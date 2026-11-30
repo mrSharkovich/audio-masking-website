@@ -1,0 +1,72 @@
+import type { QualityScores } from './httpQuality';
+import type { AudioLanguage, MaskingOptions, TranscriptSource } from '../types/audio';
+
+export interface AccountUser { id: number; name: string; email: string }
+export interface AccountNote {
+  id: string;
+  experiment_id: string | null;
+  text: string;
+  created_at: string;
+  updated_at: string;
+}
+export interface Experiment {
+  id: string;
+  filename: string;
+  format: string | null;
+  duration: number | null;
+  created_at: string;
+  status: 'completed' | 'test' | 'failed' | 'cancelled' | 'transcription';
+  mode: MaskingOptions['mode'] | null;
+  selected_matrix: number | null;
+  applied_matrix: number | null;
+  quality: QualityScores;
+  transcripts: { recording: TranscriptSource; model: string; language: AudioLanguage; text: string }[];
+}
+export interface Dashboard { experiments: Experiment[]; notes: AccountNote[] }
+
+export function historyHeaders(experiment?: string, recording?: TranscriptSource): Record<string, string> {
+  return {
+    'X-AudioMask-Request': '1',
+    ...(experiment ? { 'X-AudioMask-Experiment': experiment } : {}),
+    ...(recording ? { 'X-AudioMask-Recording': recording } : {}),
+  };
+}
+
+export function reportHistoryFailure(response: Response) {
+  if (response.headers?.get('X-AudioMask-History') === 'error') {
+    window.dispatchEvent(new Event('audiomask-history-error'));
+  }
+}
+
+export async function currentAccount(signal: AbortSignal): Promise<AccountUser | null> {
+  const user = await accountRequest<AccountUser | null>('session', 'GET', undefined, signal);
+  if (user !== null && (typeof user.id !== 'number' || typeof user.name !== 'string' || typeof user.email !== 'string')) {
+    throw new Error('Сервер вернул некорректные данные сессии.');
+  }
+  return user;
+}
+
+export class AccountRequestError extends Error {
+  constructor(message: string, readonly status: number) { super(message); }
+}
+
+export async function accountRequest<T>(path: string, method = 'GET', data?: object, signal?: AbortSignal): Promise<T> {
+  let response: Response;
+  try {
+    response = await fetch(`/api/account/${path}`, {
+      method, signal, cache: 'no-store',
+      headers: { ...historyHeaders(), ...(data ? { 'Content-Type': 'application/json' } : {}) },
+      body: data ? JSON.stringify(data) : undefined,
+    });
+  } catch {
+    throw new Error('Не удалось связаться с сервером личного кабинета.');
+  }
+  if (response.status === 204) return undefined as T;
+  const body = await response.json().catch(() => undefined);
+  if (!response.ok || body === undefined) {
+    throw new AccountRequestError(body?.error?.message ?? (typeof body?.detail === 'string' ? body.detail
+      : 'Личный кабинет временно недоступен.'), response.status);
+  }
+  return body as T;
+}
+

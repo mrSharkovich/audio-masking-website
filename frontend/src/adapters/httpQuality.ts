@@ -1,3 +1,4 @@
+import { historyHeaders, reportHistoryFailure } from './httpAccount';
 import type { MetricName, QualityResult } from '../types/audio';
 
 export const qualityMetrics = ['PESQ', 'ViSQOL', 'ViSQOL_LATTICE'] as const;
@@ -21,7 +22,7 @@ export type QualityProbe = QualityAvailability | 'checking' | 'error';
 
 export interface QualityEvaluationAdapter {
   status(signal: AbortSignal): Promise<QualityAvailability>;
-  evaluate(recordings: QualityRecordings, pairs: readonly QualityComparison[], signal: AbortSignal): Promise<QualityScores>;
+  evaluate(recordings: QualityRecordings, pairs: readonly QualityComparison[], signal: AbortSignal, experimentId?: string): Promise<QualityScores>;
 }
 
 function object(value: unknown): Record<string, unknown> {
@@ -49,6 +50,7 @@ async function request(path: string, init: RequestInit) {
   } catch {
     throw new Error('Не удалось связаться с локальным сервисом оценки качества.');
   }
+  reportHistoryFailure(response);
   const body: unknown = await response.json().catch(() => null);
   if (!response.ok) {
     const failure = object(object(body).error);
@@ -70,13 +72,13 @@ export const httpQuality: QualityEvaluationAdapter = {
     };
     return { PESQ: read('PESQ'), ViSQOL: read('ViSQOL'), ViSQOL_LATTICE: read('ViSQOL_LATTICE') };
   },
-  async evaluate(recordings, pairs, signal) {
+  async evaluate(recordings, pairs, signal, experimentId) {
     const form = new FormData();
     for (const pair of pairs) form.append('pairs', pair);
     for (const name of new Set(pairs.flatMap((pair) => pairRecordings[pair]))) {
       form.append(name, recordings[name], `${name}.wav`);
     }
-    const body = await request('evaluate', { method: 'POST', body: form, signal });
+    const body = await request('evaluate', { method: 'POST', body: form, signal, headers: historyHeaders(experimentId) });
     const comparisons = object(body.comparisons);
     const read = (name: QualityComparison): QualityResult => {
       const pair = object(comparisons[name]);

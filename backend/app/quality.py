@@ -154,14 +154,14 @@ def evaluate_uploads(uploads, pairs: list[str], settings: Settings, output_limit
         return {"comparisons": comparisons}
 
 
-def quality_router(settings: Settings, output_limit: int) -> APIRouter:
+def quality_router(settings: Settings, output_limit: int, accounts=None) -> APIRouter:
     router = APIRouter(prefix="/api/quality")
     slot = BoundedSemaphore(1)
 
     def error(status: int, code: str, message: str):
         return JSONResponse({"error": {"code": code, "message": message}}, status_code=status)
 
-    async def execute(request: Request, operation):
+    async def execute(request: Request, operation, save=None):
         if not slot.acquire(blocking=False):
             return error(503, "quality_busy", "Сервис оценки занят. Повторите запрос позже.")
         cancelled = Event()
@@ -188,7 +188,9 @@ def quality_router(settings: Settings, output_limit: int) -> APIRouter:
             checkpoint()
             if failure is not None:
                 raise failure
-            return JSONResponse(result, headers={"Cache-Control": "no-store"})
+            if save is not None:
+                await save(result)
+            return JSONResponse(result, headers=accounts.audio_headers(request) if accounts else {"Cache-Control": "no-store"})
         except QualityCancelled:
             return Response(status_code=499)
         except UploadProblem as exc:
@@ -233,7 +235,14 @@ def quality_router(settings: Settings, output_limit: int) -> APIRouter:
                     uploads = {name: form[name] for name in RECORDINGS if name in needed}
                     return evaluate_uploads(uploads, pairs, settings, output_limit, checkpoint, preparation_checkpoint)
 
-                return await execute(request, operation)
+                experiment = accounts.experiment_id(request) if accounts else None
+                user = await accounts.audio_user(request) if experiment else None
+
+                async def save(result):
+                    if user is not None:
+                        await accounts.record(request, accounts.store.quality, user, experiment, result["comparisons"])
+
+                return await execute(request, operation, save)
         except HTTPException:
             return error(422, "invalid_form", "Передайте по одному аудиофайлу для каждой записи в выбранных парах.")
 

@@ -5,13 +5,17 @@ from threading import BoundedSemaphore, Event
 from time import monotonic
 from ipaddress import ip_address
 from contextlib import nullcontext
+import sqlite3
+import wave
 
 from anyio import create_task_group, fail_after
 
 from fastapi import FastAPI, Request
 from starlette.datastructures import UploadFile
 from fastapi.responses import JSONResponse, Response
-from pydantic import BaseModel
+from pydantic import BaseModel, PrivateAttr
+from fastapi.exceptions import RequestValidationError
+from fastapi.exception_handlers import request_validation_exception_handler
 from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException
 
@@ -23,6 +27,7 @@ from .masking import (EmptyUpload, MaskingCancelled, MATRICES, MODES, NOTICE,
 from .masking_audio import prepare_masking_audio
 from .process import WorkerFailed, WorkerUnavailable
 from .quality import quality_router
+from .account import Accounts, HEADER
 
 
 def error(status: int, code: str, message: str) -> JSONResponse:
@@ -37,12 +42,27 @@ class BodyLimit:
         self.quality_limit, self.quality_timeout = quality_limit, quality_timeout
 
     async def __call__(self, scope, receive, send):
-        if scope["type"] != "http" or scope["path"] not in {"/api/asr/transcribe", "/api/masking/process", "/api/quality/evaluate"}:
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        account = scope["path"].startswith("/api/account/")
+        if account:
+            original_send = send
+
+            async def send(message):
+                if message["type"] == "http.response.start":
+                    message["headers"] = [*message.get("headers", []), (b"cache-control", b"no-store")]
+                await original_send(message)
+
+            headers = dict(scope["headers"])
+            unsafe = scope["method"] not in {"GET", "HEAD", "OPTIONS"}
+            if unsafe and (headers.get(HEADER.encode()) != b"1" or headers.get(b"sec-fetch-site") == b"cross-site"):
+                return await error(403, "request_forbidden", "Запрос отклонён.")(scope, receive, send)
+        if not account and scope["path"] not in {"/api/asr/transcribe", "/api/masking/process", "/api/quality/evaluate"}:
             return await self.app(scope, receive, send)
         masking = scope["path"] == "/api/masking/process"
         quality = scope["path"] == "/api/quality/evaluate"
         timeout = self.quality_timeout if quality else self.masking_timeout
-        limit = self.quality_limit if quality else self.limit
+        limit = 64 * 1024 if account else self.quality_limit if quality else self.limit
         if masking:
             scope["audiomask.masking_deadline"] = monotonic() + self.masking_timeout
         if quality:
@@ -50,7 +70,7 @@ class BodyLimit:
         body = bytearray()
         limit_response = None
         try:
-            with fail_after(timeout) if masking or quality else nullcontext():
+            with fail_after(10 if account else timeout) if account or masking or quality else nullcontext():
                 while True:
                     message = await receive()
                     if message["type"] == "http.disconnect":
@@ -63,6 +83,8 @@ class BodyLimit:
                     if not message.get("more_body", False):
                         break
         except TimeoutError:
+            if account:
+                return await error(408, "request_timeout", "Истекло время ожидания запроса.")(scope, receive, send)
             if quality:
                 return await error(504, "quality_timeout", "Истекло время загрузки аудио.")(scope, receive, send)
             if not masking:
@@ -86,6 +108,7 @@ class TranscriptResponse(BaseModel):
     language: Language
     model: str
     text: str
+    _duration: float | None = PrivateAttr(default=None)
 
 
 class AsrPreparationCancelled(Exception):
@@ -147,7 +170,10 @@ def recognize_file(upload: UploadFile, language: Language, adapter: AsrAdapter, 
             return error(502, "asr_failed", "Не удалось выполнить локальное распознавание речи.")
         if not isinstance(text, str):
             return error(502, "asr_failed", "ASR вернул некорректный ответ.")
-        return TranscriptResponse(language=language, model=MODELS[language], text=text)
+        result = TranscriptResponse(language=language, model=MODELS[language], text=text)
+        with wave.open(str(prepared), "rb") as audio:
+            result._duration = audio.getnframes() / audio.getframerate()
+        return result
 
 
 def create_app(settings: Settings | None = None, adapters: Mapping[str, AsrAdapter] | None = None) -> FastAPI:
@@ -162,7 +188,23 @@ def create_app(settings: Settings | None = None, adapters: Mapping[str, AsrAdapt
                        masking_timeout=settings.masking_timeout_seconds,
                        quality_limit=settings.max_file_bytes + 2 * quality_file_limit + 64 * 1024,
                        quality_timeout=settings.quality_timeout_seconds)
-    app.include_router(quality_router(settings, quality_file_limit))
+    accounts = Accounts(settings.account_database, settings.account_secure_cookie)
+    app.include_router(accounts.router)
+    app.include_router(quality_router(settings, quality_file_limit, accounts))
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_error(request: Request, exc: RequestValidationError):
+        if request.url.path.startswith("/api/account/"):
+            return error(422, "invalid_input", "Проверьте введённые данные. Для регистрации нужен пароль от 12 символов.")
+        return await request_validation_exception_handler(request, exc)
+
+    @app.exception_handler(sqlite3.Error)
+    @app.exception_handler(OSError)
+    async def storage_error(request: Request, exc: Exception):
+        if not request.url.path.startswith("/api/account/"):
+            raise exc
+        return error(503, "storage_unavailable", "Хранилище личного кабинета недоступно.")
+
     masking_executor = configured_masking_executor(settings)
     masking_slot = BoundedSemaphore(1)
 
@@ -193,6 +235,9 @@ def create_app(settings: Settings | None = None, adapters: Mapping[str, AsrAdapt
             return error(503, "masking_busy", "Обработка занята. Повторите запрос позже.")
         cancelled = Event()
         deadline = request.scope["audiomask.masking_deadline"]
+        user = None
+        metadata = None
+        saved_status = "failed"
 
         def checkpoint():
             if cancelled.is_set():
@@ -213,6 +258,8 @@ def create_app(settings: Settings | None = None, adapters: Mapping[str, AsrAdapt
                         or len(form.multi_items()) != len(form) or mode not in MODES
                         or matrix not in tuple(map(str, MATRICES))):
                     return error(422, "invalid_form", "Передайте один аудиофайл, допустимый режим и размер матрицы.")
+                user = await accounts.audio_user(request)
+                metadata = (upload.filename, mode, int(matrix))
                 failure = None
                 async with create_task_group() as task_group:
                     task_group.start_soon(watch_disconnect)
@@ -226,8 +273,17 @@ def create_app(settings: Settings | None = None, adapters: Mapping[str, AsrAdapt
                 checkpoint()
                 if failure is not None:
                     raise failure
-                return JSONResponse(result, headers={"Cache-Control": "no-store"})
+                duration = result.pop("duration")
+                saved_status = "test" if result["test_mode"] else "completed"
+                if user is not None:
+                    experiment = await accounts.record(request, accounts.store.experiment, user, upload.filename,
+                                                       duration, saved_status, mode, int(matrix),
+                                                       result["applied_matrix"])
+                    if experiment:
+                        result["experiment_id"] = experiment
+                return JSONResponse(result, headers=accounts.audio_headers(request))
         except MaskingCancelled:
+            saved_status = "cancelled"
             return Response(status_code=499)
         except TimeoutError:
             return error(504, "masking_timeout", "Истекло время обработки.")
@@ -250,6 +306,10 @@ def create_app(settings: Settings | None = None, adapters: Mapping[str, AsrAdapt
         finally:
             cancelled.set()
             masking_slot.release()
+            if user is not None and metadata and saved_status in {"failed", "cancelled"}:
+                filename, mode, matrix = metadata
+                await accounts.record(request, accounts.store.experiment, user, filename, None,
+                                      saved_status, mode, matrix)
 
     @app.get("/api/health")
     def health():
@@ -276,6 +336,7 @@ def create_app(settings: Settings | None = None, adapters: Mapping[str, AsrAdapt
                     return error(422, "invalid_form", "Поле file должно содержать аудиофайл.")
                 if language not in ("ru", "en"):
                     return error(422, "invalid_language", "Допустимые языки: ru и en.")
+                user = await accounts.audio_user(request)
                 cancelled = Event()
 
                 async def watch_disconnect():
@@ -286,12 +347,22 @@ def create_app(settings: Settings | None = None, adapters: Mapping[str, AsrAdapt
                 async with create_task_group() as task_group:
                     task_group.start_soon(watch_disconnect)
                     try:
-                        return await run_in_threadpool(recognize, upload, language, registry[MODELS[language]],
-                                                       settings, slots, cancelled)
+                        result = await run_in_threadpool(recognize, upload, language, registry[MODELS[language]],
+                                                         settings, slots, cancelled)
                     except AsrPreparationCancelled:
                         return Response(status_code=499)
                     finally:
                         task_group.cancel_scope.cancel()
+                if isinstance(result, TranscriptResponse):
+                    if cancelled.is_set():
+                        return Response(status_code=499)
+                    experiment = accounts.experiment_id(request)
+                    recording = request.headers.get("x-audiomask-recording", "original")
+                    if user is not None and recording in {"original", "masked", "demasked"} and (experiment or recording == "original"):
+                        await accounts.record(request, accounts.store.transcript, user, experiment, upload.filename,
+                                              result._duration, recording, result)
+                    return JSONResponse(result.model_dump(), headers=accounts.audio_headers(request))
+                return result
         except HTTPException:
             return error(422, "invalid_form", "Некорректный multipart-запрос.")
         except Exception:

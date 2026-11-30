@@ -89,7 +89,10 @@ export function TranscriptionPanel({ source, maskedResult, adapter, audioLanguag
         if (!file) continue;
         let response: OperationValue<string>;
         try {
-          response = await adapter.transcribe(file, audioLanguage, controller.signal);
+          const experimentId = maskedResult?.experimentId;
+          response = await (experimentId || item !== 'original'
+            ? adapter.transcribe(file, audioLanguage, controller.signal, { experimentId, recording: item })
+            : adapter.transcribe(file, audioLanguage, controller.signal));
         } catch {
           response = { status: 'error', message: 'Не удалось выполнить распознавание. Проверьте доступность локального backend.' };
         }

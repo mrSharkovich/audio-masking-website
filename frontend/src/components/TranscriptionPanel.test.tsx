@@ -6,7 +6,7 @@ import { TranscriptionPanel } from './TranscriptionPanel';
 import { createHttpTranscriptionAdapter } from '../adapters/httpTranscription';
 import { App } from '../App';
 import { readBytes, syntheticWav } from '../test/audio';
-import type { AsrMaskedAudio, AudioLanguage } from '../types/audio';
+import type { AsrMaskedAudio, AudioLanguage, TranscriptSource } from '../types/audio';
 
 const response = (language: 'ru' | 'en', text: string) => new Response(JSON.stringify({ language, model: language === 'ru' ? 'gigaam-multi' : 'whisper', text }));
 const sourceLabel = 'Исходная запись';
@@ -215,25 +215,46 @@ it('aborts and clears results when source changes or panel unmounts', async () =
   expect(fetcher.mock.calls[1][1]?.signal?.aborted).toBe(true);
 });
 
-it.each([
-  [[sourceLabel, demaskedLabel], ['original.wav', 'demasked.wav']],
-  [[maskedLabel, demaskedLabel], ['masked.wav', 'demasked.wav']],
-  [[sourceLabel, maskedLabel, demaskedLabel], ['original.wav', 'masked.wav', 'demasked.wav']],
-])('recognizes each selected recording once and in order (%j)', async (labels, files) => {
-  const transcribe = vi.fn(async (file: Blob) => ({ status: 'success', value: `Текст ${(file as File).name}` } as const));
+it.each<{ recordings: TranscriptSource[]; experimentId?: string }>([
+  { recordings: ['original', 'demasked'] },
+  { recordings: ['masked', 'demasked'] },
+  { recordings: ['original', 'masked', 'demasked'] },
+  { recordings: ['original', 'masked', 'demasked'], experimentId: '12345678-1234-4123-8123-123456789abc' },
+])('recognizes $recordings once and in order (experiment $experimentId)', async ({ recordings, experimentId }) => {
+  const transcribe = vi.fn(async (file: File) => ({ status: 'success', value: 'Текст ' + file.name } as const));
   const user = userEvent.setup();
-  render(<TranscriptionPanel source={syntheticWav('original.wav')} maskedResult={result}
+  const original = syntheticWav('original.wav');
+  // Distinct final PCM samples let the test detect swapped audio payloads.
+  const masked = new File([original.slice(0, -2), Uint8Array.of(1, 0)], 'masked.wav', { type: original.type });
+  const demasked = new File([original.slice(0, -2), Uint8Array.of(2, 0)], 'demasked.wav', { type: original.type });
+  const maskedResult: AsrMaskedAudio = {
+    audio: masked, fileName: masked.name, demonstration: false, experimentId,
+    masking: { demasked, demaskedFileName: demasked.name, options: { mode: 'two-sided', matrix: 64 }, appliedMatrix: 64 },
+  };
+  const files = { original, masked, demasked };
+  const labels = { original: sourceLabel, masked: maskedLabel, demasked: demaskedLabel };
+  render(<TranscriptionPanel source={original} maskedResult={maskedResult}
     adapter={{ transcribe }} audioLanguage="en" onAudioLanguageChange={() => {}} />);
   expect(screen.getByLabelText(sourceLabel)).toBeChecked();
   expect(screen.getByLabelText(maskedLabel)).not.toBeChecked();
   expect(screen.getByLabelText(demaskedLabel)).not.toBeChecked();
-  for (const label of [demaskedLabel, maskedLabel, sourceLabel]) {
-    if (labels.includes(label) !== (label === sourceLabel)) await user.click(screen.getByLabelText(label));
+  for (const recording of ['demasked', 'masked', 'original'] as const) {
+    if (recordings.includes(recording) !== (recording === 'original')) {
+      await user.click(screen.getByLabelText(labels[recording]));
+    }
   }
   await user.click(screen.getByRole('button', { name: 'Запустить транскрибацию' }));
-  for (const file of files) expect(await screen.findByText(`Текст ${file}`)).toBeInTheDocument();
-  expect(transcribe.mock.calls.map(([file]) => (file as File).name)).toEqual(files);
-  for (const file of files) expect(transcribe).toHaveBeenCalledWith(expect.objectContaining({ name: file }), 'en', expect.any(AbortSignal));
+  for (const recording of recordings) {
+    expect(await screen.findByText('Текст ' + files[recording].name)).toBeInTheDocument();
+  }
+  expect(transcribe).toHaveBeenCalledTimes(recordings.length);
+  for (const [index, recording] of recordings.entries()) {
+    const file = files[recording];
+    const history = experimentId || recording !== 'original' ? [{ experimentId, recording }] : [];
+    expect(transcribe).toHaveBeenNthCalledWith(index + 1,
+      expect.objectContaining({ name: file.name, type: file.type }), 'en', expect.any(AbortSignal), ...history);
+    expect(await readBytes(transcribe.mock.calls[index][0])).toEqual(await readBytes(file));
+  }
 });
 
 it('continues the ordered batch after a rejected middle request', async () => {
@@ -340,13 +361,28 @@ it('retains completed items on cancel and invalidates only replaced audio, inclu
 
 it('uses default HTTP adapter in App and never shows fake text after a server error', async () => {
   window.history.replaceState(null, '', '/process');
-  const fetcher = vi.fn().mockResolvedValue(new Response(JSON.stringify({ error: { code: 'asr_unavailable', message: 'private/path' }, text: 'FAKE TEXT' }), { status: 503 }));
+  const fetcher = vi.fn<typeof fetch>(async (url) => {
+    if (url === '/api/account/session') return Response.json(null);
+    if (url === '/api/masking/status') return Response.json({ available: false, test_mode: false, notice: null });
+    if (url === '/api/asr/transcribe') {
+      return Response.json({ error: { code: 'asr_unavailable', message: 'private/path' }, text: 'FAKE TEXT' }, { status: 503 });
+    }
+    throw new Error('Unexpected request: ' + url);
+  });
   vi.stubGlobal('fetch', fetcher);
   render(<App />);
   fireEvent.change(screen.getByLabelText('Аудиофайл'), { target: { files: [syntheticWav()] } });
-  expect(fetcher).toHaveBeenCalledExactlyOnceWith('/api/masking/status', expect.objectContaining({ cache: 'no-store' }));
+  await waitFor(() => {
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(fetcher).toHaveBeenCalledWith('/api/account/session', expect.objectContaining({ method: 'GET', cache: 'no-store' }));
+    expect(fetcher).toHaveBeenCalledWith('/api/masking/status', expect.objectContaining({ cache: 'no-store' }));
+  });
   fireEvent.click(screen.getByRole('button', { name: 'Запустить транскрибацию' }));
   expect(await screen.findByText('Локальная ASR-модель пока не подключена или недоступна.')).toBeInTheDocument();
+  expect(fetcher).toHaveBeenCalledTimes(3);
+  expect(fetcher).toHaveBeenNthCalledWith(3, '/api/asr/transcribe', expect.objectContaining({
+    method: 'POST', body: expect.any(FormData),
+  }));
   expect(screen.queryByText('FAKE TEXT')).not.toBeInTheDocument();
   expect(screen.queryByText('private/path')).not.toBeInTheDocument();
   expect(screen.queryByRole('button', { name: 'Копировать текст оригинала' })).not.toBeInTheDocument();

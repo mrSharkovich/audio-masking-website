@@ -36,6 +36,8 @@ class Settings:
     masking_runner_script: Path | None = None
     quality_python: Path | None = None
     quality_timeout_seconds: float = 30
+    account_database: Path = Path("storage/accounts.sqlite3")
+    account_secure_cookie: bool = False
 
     def __post_init__(self) -> None:
         if self.max_file_bytes <= 0 or self.max_duration_seconds <= 0:
@@ -71,6 +73,8 @@ class Settings:
             masking_timeout_seconds=float(os.environ.get("AUDIOMASK_MASKING_TIMEOUT_SECONDS", 30)),
             masking_runner_python=Path(runner_python) if runner_python else None,
             masking_runner_script=Path(runner_script) if runner_script else None,
+            account_database=Path(os.environ.get("AUDIOMASK_ACCOUNT_DATABASE", "storage/accounts.sqlite3")),
+            account_secure_cookie=os.environ.get("AUDIOMASK_ACCOUNT_SECURE_COOKIE", "0") == "1",
             quality_python=Path(quality_python) if quality_python else None,
             quality_timeout_seconds=float(os.environ.get("AUDIOMASK_QUALITY_TIMEOUT_SECONDS", 30)),
         )

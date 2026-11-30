@@ -11,6 +11,7 @@ export interface DemoSettings {
 }
 
 export interface AudioResult {
+  experimentId?: string;
   id: string;
   audio: Blob;
   fileName: string;
@@ -58,9 +59,11 @@ export interface QualityAdapter {
   evaluate(resultId: string, outcome: DemoOutcome): Promise<Pick<QualityResult, 'PESQ' | 'ViSQOL'>>;
 }
 export interface TranscriptionAdapter {
-  transcribe(audio: Blob, language: AudioLanguage, signal?: AbortSignal): Promise<OperationValue<string>>;
+  transcribe(audio: Blob, language: AudioLanguage, signal?: AbortSignal,
+    history?: { experimentId?: string; recording: TranscriptSource }): Promise<OperationValue<string>>;
 }
 export interface AsrMaskedAudio {
+  experimentId?: string;
   audio: Blob;
   fileName: string;
   demonstration: boolean;

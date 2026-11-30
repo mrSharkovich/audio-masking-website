@@ -136,7 +136,8 @@ it.each([true, false])('reports the actual metric availability in test mode (all
   expect(await screen.findByText(allReady ? 'Оценка качества доступна. Настоящее маскирование пока не выполняется.'
     : 'Доступна часть метрик оценки качества. Настоящее маскирование пока не выполняется.')).toBeInTheDocument();
   expect(screen.queryByText(/оценка качества пока недоступны|распознавание речи доступно/i)).not.toBeInTheDocument();
-  expect(fetcher.mock.calls.map(([url]) => url)).toEqual(['/api/masking/status', '/api/quality/status']);
+  expect(fetcher.mock.calls.map(([url]) => url).filter((url) => url !== '/api/account/session'))
+    .toEqual(['/api/masking/status', '/api/quality/status']);
 });
 
 it('reports an unreachable backend without asserting metric or ASR readiness', async () => {
@@ -146,7 +147,7 @@ it('reports an unreachable backend without asserting metric or ASR readiness', a
   await act(async () => {});
   expect(screen.getByText('Локальный backend недоступен или маскирование в нём не подключено.')).toBeInTheDocument();
   expect(screen.queryByText(/оценка качества доступна|распознавание речи доступно/i)).not.toBeInTheDocument();
-  expect(fetcher).toHaveBeenCalledOnce();
+  expect(fetcher.mock.calls.filter(([url]) => url !== '/api/account/session')).toHaveLength(1);
 });
 
 it('opens parameters for each accepted file and preserves manual toggling on re-render', async () => {

@@ -1,3 +1,4 @@
+import { historyHeaders, reportHistoryFailure } from './httpAccount';
 import { asrConfigurations, emptyTranscriptionTitle } from '../types/audio';
 import type { OperationValue, TranscriptionAdapter } from '../types/audio';
 
@@ -26,7 +27,7 @@ export function createHttpTranscriptionAdapter({ timeoutMs = 180000, fetcher }: 
   timeoutMs?: number; fetcher?: typeof fetch;
 } = {}): TranscriptionAdapter {
   return {
-    async transcribe(audio, language, signal) {
+    async transcribe(audio, language, signal, history) {
       const controller = new AbortController();
       const abort = () => controller.abort();
       let timedOut = false;
@@ -47,7 +48,9 @@ export function createHttpTranscriptionAdapter({ timeoutMs = 180000, fetcher }: 
         form.append('language', language);
         const response = await (fetcher ?? fetch)('/api/asr/transcribe', {
           method: 'POST', body: form, signal: controller.signal,
+          headers: historyHeaders(history?.experimentId, history?.recording),
         });
+        reportHistoryFailure(response);
         let body: unknown;
         try { body = await response.json(); }
         catch { if (response.ok) return failure('Сервер вернул некорректный ответ распознавания.'); }

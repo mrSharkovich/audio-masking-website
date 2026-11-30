@@ -4,6 +4,8 @@ import { HomePage } from './pages/HomePage';
 import { ProcessPage } from './pages/ProcessPage';
 import { HowItWorksPage } from './pages/HowItWorksPage';
 import { AboutPage } from './pages/AboutPage';
+import { AccountPage } from './pages/AccountPage';
+import { currentAccount, type AccountUser } from './adapters/httpAccount';
 import type { AudioAdapters, AudioLanguage } from './types/audio';
 
 const pages = [
@@ -11,6 +13,7 @@ const pages = [
   { path: '/process', label: 'Обработка' },
   { path: '/how-it-works', label: 'Как это работает' },
   { path: '/about', label: 'О проекте' },
+  { path: '/account', label: 'Личный кабинет' },
 ];
 
 function Brand() {
@@ -21,6 +24,16 @@ export function App({ adapters }: { adapters?: AudioAdapters }) {
   const { theme, toggle } = useTheme();
   const [audioLanguage, setAudioLanguage] = useState<AudioLanguage>('ru');
   const [path, setPath] = useState(window.location.pathname);
+  const [user, setUser] = useState<AccountUser | null>();
+  const [sessionError, setSessionError] = useState('');
+  const [sessionAttempt, setSessionAttempt] = useState(0);
+  useEffect(() => {
+    const controller = new AbortController();
+    void currentAccount(controller.signal)
+      .then((current) => { if (!controller.signal.aborted) setUser(current); })
+      .catch((error: Error) => { if (!controller.signal.aborted) setSessionError(error.message); });
+    return () => controller.abort();
+  }, [sessionAttempt]);
   const main = useRef<HTMLElement>(null);
   const previousPath = useRef(path);
   useEffect(() => {
@@ -53,11 +66,15 @@ export function App({ adapters }: { adapters?: AudioAdapters }) {
   return <div onClick={navigate}>
     <a className="skip-link" href="#main-content">К содержимому страницы</a>
     <header className="site-header"><div className="header-inner"><Brand />
-      <nav aria-label="Основная навигация">{pages.map((page) => <a key={page.path} href={page.path} aria-current={path === page.path ? 'page' : undefined}>{page.label}</a>)}</nav>
+      <nav aria-label="Основная навигация">{pages.map((page) => <a key={page.path} href={page.path} aria-current={path === page.path ? 'page' : undefined}>{page.label}{page.path === '/account' && user ? <span className="nav-account-name"> · {user.name}</span> : null}</a>)}</nav>
       <button type="button" className="theme-toggle" onClick={toggle} aria-label="Тёмная тема" aria-pressed={theme === 'dark'}><span aria-hidden="true">{theme === 'dark' ? '☾' : '☀'}</span><span>{theme === 'dark' ? 'Тёмная' : 'Светлая'}</span></button>
     </div></header>
     <main className="page-shell" id="main-content" ref={main} tabIndex={-1}>
-      {path === '/' ? <HomePage /> : path === '/process' ? <ProcessPage adapters={adapters} audioLanguage={audioLanguage} onAudioLanguageChange={setAudioLanguage} /> : path === '/how-it-works' ? <HowItWorksPage /> : path === '/about' ? <AboutPage /> : <section className="workspace-section"><h1>Страница не найдена</h1><a href="/">На главную</a></section>}
+      {path === '/' ? <HomePage /> : path === '/process' ? <ProcessPage adapters={adapters} audioLanguage={audioLanguage} onAudioLanguageChange={setAudioLanguage} /> : path === '/how-it-works' ? <HowItWorksPage /> : path === '/about' ? <AboutPage /> : path === '/account'
+        ? <AccountPage user={user} sessionError={sessionError} onUser={setUser} retry={() => {
+          setSessionError('');
+          setSessionAttempt((value) => value + 1);
+        }} /> : <section className="workspace-section"><h1>Страница не найдена</h1><a href="/">На главную</a></section>}
     </main>
     <footer className="site-footer"><span>AudioMask</span><p>Исследование маскирования аудиозаписей</p></footer>
   </div>;

@@ -45,8 +45,9 @@ function qualityReport(scores: QualityScores, names: RecordingNames | undefined,
   return ['| Сравнение | PESQ | ViSQOL | ViSQOL с lattice |', '| --- | --- | --- | --- |', ...rows, ''].join('\n');
 }
 
-export function QualityPanel({ recordings, recordingNames, testMode, adapter = httpQuality, probe }: {
+export function QualityPanel({ recordings, recordingNames, testMode, adapter = httpQuality, probe, experimentId }: {
   recordings: QualityRecordings | null;
+  experimentId?: string;
   recordingNames?: RecordingNames;
   testMode: boolean;
   adapter?: QualityEvaluationAdapter;
@@ -89,7 +90,9 @@ export function QualityPanel({ recordings, recordingNames, testMode, adapter = h
     setMessage('');
     setRunning(true);
     try {
-      const result = await adapter.evaluate(recordings, selected, controller.signal);
+      const result = await (experimentId
+        ? adapter.evaluate(recordings, selected, controller.signal, experimentId)
+        : adapter.evaluate(recordings, selected, controller.signal));
       if (!controller.signal.aborted) setScores(result);
     } catch (failure) {
       if (!controller.signal.aborted) {

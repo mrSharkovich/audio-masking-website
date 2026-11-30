@@ -78,7 +78,7 @@ export function ResultView(props: Props) {
       <button className="button secondary" type="button" onClick={props.onNew}>Загрузить другой файл</button>
     </div>
     <div className="additional-tools" key={props.result.id}>
-      <QualityPanel testMode={Boolean(test)} probe={props.qualityProbe} recordingNames={{
+      <QualityPanel experimentId={props.result.experimentId} testMode={Boolean(test)} probe={props.qualityProbe} recordingNames={{
         original: props.source.name, masked: props.result.fileName, demasked: details?.demaskedFileName,
       }} recordings={details ? {
         original: props.source, masked: props.result.audio, demasked: details.demasked,

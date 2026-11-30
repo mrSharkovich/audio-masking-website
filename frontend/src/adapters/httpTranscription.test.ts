@@ -16,7 +16,9 @@ it.each([['ru', 'gigaam-multi'], ['en', 'whisper']] as const)('sends file and %s
   expect(options.body.get('file').name).toBe(audio.name);
   expect(await readBytes(options.body.get('file'))).toEqual(await readBytes(audio));
   expect(options.body.get('language')).toBe(language);
-  expect(options.headers).toBeUndefined();
+  const headers = new Headers(options.headers);
+  expect(headers.get('X-AudioMask-Request')).toBe('1');
+  expect(headers.has('Content-Type')).toBe(false);
 });
 
 it.each([400, 413, 415, 422, 503, 504, 502, 500])('handles HTTP %s without trusting error text or fake transcripts', async (status) => {

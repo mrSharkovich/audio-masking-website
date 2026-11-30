@@ -18,6 +18,12 @@ const settings: DemoSettings = { enabled: false, masking: 'unavailable', quality
 export function ProcessPage({ adapters = defaultAdapters, audioLanguage, onAudioLanguageChange }: { adapters?: AudioAdapters; audioLanguage: AudioLanguage; onAudioLanguageChange: (language: AudioLanguage) => void }) {
   const workspace = useWorkspace(adapters.masking);
   const [availability, setAvailability] = useState<MaskingAvailability>('unavailable');
+  const [historyError, setHistoryError] = useState(false);
+  useEffect(() => {
+    const showError = () => setHistoryError(true);
+    window.addEventListener('audiomask-history-error', showError);
+    return () => window.removeEventListener('audiomask-history-error', showError);
+  }, []);
   const [quality, setQuality] = useState<QualityProbe>('checking');
   const mode = workspace.view === 'result' && workspace.result
     ? workspace.result.testMasking ? 'test' : workspace.result.masking ? 'real' : availability
@@ -65,6 +71,7 @@ export function ProcessPage({ adapters = defaultAdapters, audioLanguage, onAudio
           {mode === 'test' ? <span>{qualityNotice} Настоящее маскирование пока не выполняется.</span>
             : <span>Локальный backend недоступен или маскирование в нём не подключено.</span>}
         </div></div> : null}
+        {historyError ? <p className="message error" role="alert">Не удалось сохранить часть результатов в личном кабинете.</p> : null}
         <div className="studio-frame"><div className="studio-topline"><span><span aria-hidden="true">●</span> AudioMask Studio</span><span>{mode === 'test' ? 'Тестовый режим' : mode === 'real' ? 'Маскирование подключено' : 'Сервис не подключён'}</span></div>
           <div className="workspace-content">
             {workspace.view === 'result' && workspace.result && workspace.source ? <>

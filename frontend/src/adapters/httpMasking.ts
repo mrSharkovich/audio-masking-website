@@ -1,3 +1,4 @@
+import { historyHeaders, reportHistoryFailure } from './httpAccount';
 import { maskingTestNotice, matrixSizes } from '../types/audio';
 import type { AudioResult, MaskingAdapter, MatrixSize, OperationValue } from '../types/audio';
 
@@ -66,9 +67,10 @@ export function createHttpMaskingAdapter({ timeoutMs = 45000, fetcher }: {
         form.append('mode', options.mode);
         form.append('matrix', String(options.matrix));
         const response = await (fetcher ?? fetch)('/api/masking/process', {
-          method: 'POST', body: form, signal: controller.signal,
+          method: 'POST', body: form, signal: controller.signal, headers: historyHeaders(),
         });
         controller.signal.throwIfAborted();
+        reportHistoryFailure(response);
         const body: unknown = await response.json().catch(() => null);
         controller.signal.throwIfAborted();
         if (!response.ok) return httpError(response.status, body);
@@ -84,6 +86,7 @@ export function createHttpMaskingAdapter({ timeoutMs = 45000, fetcher }: {
         const demasked = await readWav(body.demasked, demaskedFileName, controller.signal);
         const details = { options, appliedMatrix: body.applied_matrix as MatrixSize, demasked, demaskedFileName };
         return { status: 'success', value: { id: crypto.randomUUID(), audio, fileName, demonstration: test,
+          ...(typeof body.experiment_id === 'string' ? { experimentId: body.experiment_id } : {}),
           ...(test ? { testMasking: details } : { masking: details }) } };
       } catch {
         if (timedOut) return failure('Истекло время ожидания обработки.');

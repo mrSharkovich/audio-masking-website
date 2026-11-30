@@ -1,4 +1,5 @@
 from base64 import b64encode
+import wave
 from pathlib import Path
 from shutil import copyfile
 from stat import S_ISREG
@@ -145,6 +146,8 @@ def process_upload(upload: BinaryIO, mode: MaskingMode, matrix: int, executor: M
             files[name] = {"file_name": path.name, "media_type": "audio/wav",
                            "base64": b64encode(path.read_bytes()).decode("ascii")}
         checkpoint()
-        return {"test_mode": executor.test_mode, "masking_performed": not executor.test_mode,
+        with wave.open(str(prepared), "rb") as audio:
+            duration = audio.getnframes() / audio.getframerate()
+        return {"duration": duration, "test_mode": executor.test_mode, "masking_performed": not executor.test_mode,
                 "notice": NOTICE if executor.test_mode else None,
                 "mode": mode, "selected_matrix": matrix, "applied_matrix": applied, **files}

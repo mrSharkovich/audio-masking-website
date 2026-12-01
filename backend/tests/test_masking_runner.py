@@ -15,7 +15,7 @@ import unittest
 from unittest.mock import patch
 import wave
 
-from fastapi.testclient import TestClient
+from legal_fixtures import ConfirmedAudioClient, scope_headers
 from httpx import Request
 
 from app.config import Settings
@@ -31,7 +31,7 @@ class MaskingRunnerTests(unittest.TestCase):
         self.root = Path(temp.name)
         self.uploads = self.root / "uploads"
         self.uploads.mkdir()
-        self.settings = Settings(temp_directory=self.uploads, masking_runner_python=Path(sys.executable))
+        self.settings = Settings(temp_directory=self.uploads, account_database=self.root / "accounts.sqlite3", masking_runner_python=Path(sys.executable))
 
     def configured(self, scenario):
         script = self.root / f"{scenario}.py"
@@ -39,7 +39,7 @@ class MaskingRunnerTests(unittest.TestCase):
         return replace(self.settings, masking_runner_script=script)
 
     def client(self, settings):
-        client = TestClient(create_app(settings), client=("127.0.0.1", 10000))
+        client = ConfirmedAudioClient(create_app(replace(settings, account_database=self.settings.account_database)), client=("127.0.0.1", 10000))
         self.addCleanup(client.close)
         return client
 
@@ -164,7 +164,8 @@ class MaskingRunnerTests(unittest.TestCase):
                 sent.append(message)
 
             await app({"type": "http", "path": PROCESS, "method": "POST", "query_string": b"",
-                       "headers": [(name.lower(), value) for name, value in request.headers.raw],
+                       "headers": [(name.lower(), value) for name, value in [*request.headers.raw, *scope_headers(app, PROCESS)]
+                                   if name.lower() != b"host"],
                        "client": ("127.0.0.1", 12345)}, receive, send)
             self.assertEqual(sent[0]["status"], 499)
 

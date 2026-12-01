@@ -22,7 +22,15 @@ export interface Experiment {
   quality: QualityScores;
   transcripts: { recording: TranscriptSource; model: string; language: AudioLanguage; text: string }[];
 }
-export interface Dashboard { experiments: Experiment[]; notes: AccountNote[] }
+export interface Dashboard {
+  experiments: Experiment[];
+  notes: AccountNote[];
+  next_offset?: number;
+  next_notes_offset?: number;
+  linked_notes?: AccountNote[];
+  linked_notes_truncated?: boolean;
+  summary?: { processed: number; tests: number; assessments: number; transcripts: number };
+}
 
 export function historyHeaders(experiment?: string, recording?: TranscriptSource): Record<string, string> {
   return {
@@ -69,4 +77,7 @@ export async function accountRequest<T>(path: string, method = 'GET', data?: obj
   }
   return body as T;
 }
+
+
+
 

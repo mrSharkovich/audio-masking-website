@@ -1,18 +1,25 @@
+from contextlib import contextmanager
 from collections import OrderedDict
 from hashlib import pbkdf2_hmac, sha256
 from hmac import compare_digest
+import json
 import re
 from secrets import token_bytes, token_urlsafe
 import sqlite3
+from tempfile import SpooledTemporaryFile
 from threading import BoundedSemaphore, Lock
 from time import time
 from uuid import UUID
 
-from fastapi import APIRouter, HTTPException, Request, Response
-from pydantic import BaseModel, Field, SecretStr, field_validator
+from fastapi import APIRouter, HTTPException, Query, Request, Response
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, Field, SecretStr, StrictBool, field_validator
 from starlette.concurrency import run_in_threadpool
 
 from .account_store import AccountStore
+from .legal import (ACCOUNT_ACTIONS, DOCUMENTS, AccountChoices, AudioChoices, Choice, LegalConfirmations,
+                    accept_account, cleanup, consent_history, event, latest_account_consent, missing_account_documents, publish,
+                    validate, withdraw_account)
 
 
 COOKIE = "audiomask_session"
@@ -53,8 +60,24 @@ class Profile(BaseModel):
         return name.strip()
 
 
-class Registration(Credentials, Profile):
+class Registration(Credentials, Profile, AccountChoices):
     password: SecretStr = Field(min_length=12, max_length=256)
+
+
+class Reauthentication(BaseModel):
+    current_password: SecretStr = Field(min_length=1, max_length=256)
+
+
+class ChangePassword(Reauthentication):
+    new_password: SecretStr = Field(min_length=12, max_length=256)
+
+
+class DeleteAccount(Reauthentication):
+    confirmed: StrictBool
+
+
+class TranscriptPreference(BaseModel):
+    enabled: StrictBool
 
 
 class NoteInput(BaseModel):
@@ -70,12 +93,14 @@ class NoteInput(BaseModel):
 
 
 class Accounts:
-    def __init__(self, path, secure_cookie):
+    def __init__(self, path, secure_cookie, temp_directory=None):
         self.store = AccountStore(path)
         self.secure_cookie = secure_cookie
+        self.temp_directory = temp_directory
         self.attempts = OrderedDict()
         self.lock = Lock()
         self.hash_slots = BoundedSemaphore(4)
+        self.legal = LegalConfirmations(self, COOKIE)
         self.router = self.routes()
 
     def limit(self, request):
@@ -92,39 +117,70 @@ class Accounts:
             if len(self.attempts) > 4096:
                 self.attempts.popitem(last=False)
 
-    def session(self, request):
+    def session(self, request, db=None):
         token = request.cookies.get(COOKIE, "")
         if not re.fullmatch(r"[A-Za-z0-9_-]{43}", token):
             return None
-        return self.store.session(token_hash(token))
+        return self.store.session(token_hash(token), db=db)
 
-    def require(self, request):
-        user = self.session(request)
+    def require(self, request, db=None, *, consent=False):
+        user = self.session(request, db)
         if user is None:
             raise HTTPException(401, "Войдите в личный кабинет.")
+        latest = latest_account_consent(db, user["id"]) if consent else None
+        if latest and latest["action"] == "withdrawn":
+            raise HTTPException(409, "Подтвердите актуальные документы в личном кабинете.")
         return user
 
+    @contextmanager
+    def transaction(self, request, *, write=False, consent=False):
+        with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+            yield db, self.require(request, db, consent=consent)
+
+    @contextmanager
+    def reauthenticate(self, request, password):
+        self.limit(request)
+        try:
+            with self.transaction(request, write=True) as (db, user):
+                encoded = db.execute("SELECT password_hash FROM users WHERE id = ?", (user["id"],)).fetchone()[0]
+                salt, expected = encoded.split(":")
+                if not compare_digest(password_hash(password.get_secret_value(), bytes.fromhex(salt)), expected):
+                    raise HTTPException(403, "Текущий пароль неверен.")
+                yield db, user["id"]
+        finally:
+            self.hash_slots.release()
+
     def set_session(self, db, request, response, user):
-        db.execute("DELETE FROM sessions WHERE expires <= ? OR token_hash = ?",
-                   (int(time()), token_hash(request.cookies.get(COOKIE, ""))))
+        cleanup(db)
+        previous = token_hash(request.cookies.get(COOKIE, ""))
+        self.revoke_session(db, previous)
         token = token_urlsafe(32)
         db.execute("INSERT INTO sessions VALUES (?,?,?)", (token_hash(token), user, int(time()) + TTL))
         response.set_cookie(COOKIE, token, max_age=TTL, httponly=True, secure=self.secure_cookie,
                             samesite="strict", path="/api")
 
+    @staticmethod
+    def revoke_session(db, token):
+        db.execute("DELETE FROM audio_confirmations WHERE user_id IS NOT NULL AND binding_hash = ?", (token,))
+        db.execute("DELETE FROM sessions WHERE token_hash = ?", (token,))
+
+    def clear_session_cookie(self, response):
+        response.delete_cookie(COOKIE, path="/api", secure=self.secure_cookie, httponly=True, samesite="strict")
+
+    def record_if_allowed(self, request, operation, args):
+        with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if not self.legal.valid(db, request):
+                return False
+            return operation(*args, db=db)
+
     async def audio_user(self, request):
-        if request.headers.get(HEADER) != "1" or request.headers.get("sec-fetch-site") == "cross-site":
-            return None
-        try:
-            user = await run_in_threadpool(self.session, request)
-        except (sqlite3.Error, OSError):
-            request.state.history_failed = True
-            return None
-        return user["id"] if user is not None else None
+        return request.state.audio_user
 
     async def record(self, request, operation, *args):
         try:
-            saved = await run_in_threadpool(operation, *args)
+            saved = await run_in_threadpool(self.record_if_allowed, request, operation, args)
             if saved is False:
                 request.state.history_failed = True
             return saved
@@ -146,24 +202,176 @@ class Accounts:
         except ValueError:
             return None
 
+    def export_pages(self, db, user, field):
+        offset = 0
+        while True:
+            experiments = field == "experiments"
+            page = self.store.dashboard(user, db=db, limit=20,
+                                        offset=offset if experiments else 0,
+                                        notes_offset=0 if experiments else offset,
+                                        include_experiments=experiments, include_notes=not experiments)
+            yield from page[field]
+            next_offset = page.get("next_offset" if experiments else "next_notes_offset")
+            if next_offset is None:
+                return
+            offset = next_offset
+
     def routes(self):
         router = APIRouter(prefix="/api/account")
 
+        @router.get("/legal/documents")
+        def documents():
+            return list(DOCUMENTS.values())
+
+        @router.get("/legal/account")
+        def account_documents(request: Request):
+            with self.transaction(request) as (db, user):
+                return {"missing": missing_account_documents(db, user["id"])}
+
+        @router.post("/legal/account", status_code=204)
+        def confirm_account(data: AccountChoices, request: Request):
+            for key, _, _ in ACCOUNT_ACTIONS:
+                validate(getattr(data, key), key)
+            with self.transaction(request, write=True) as (db, user):
+                publish(db)
+                accept_account(db, user["id"])
+
+        @router.post("/legal/audio", status_code=201)
+        def confirm_audio(data: AudioChoices, request: Request, response: Response):
+            return self.legal.issue(data, request, response)
+
+        @router.post("/legal/account/consent", status_code=204)
+        def grant_account_consent(data: Choice, request: Request):
+            validate(data, "consent")
+            with self.transaction(request, write=True) as (db, user):
+                publish(db)
+                if "consent" in missing_account_documents(db, user["id"]):
+                    event(db, ACCOUNT_ACTIONS[0], user["id"])
+
+        @router.delete("/legal/account", status_code=204)
+        def revoke_account_consent(request: Request):
+            with self.transaction(request, write=True) as (db, user):
+                withdraw_account(db, user["id"])
+
+        @router.delete("/legal/audio", status_code=204)
+        def revoke_audio_consent(request: Request):
+            with self.store.connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                self.legal.withdraw_audio(db, request)
+
+        @router.get("/privacy")
+        def privacy(request: Request, offset: int = Query(0, ge=0, le=2_147_483_647)):
+            with self.transaction(request) as (db, user):
+                events = consent_history(db, user["id"], offset=offset)
+                latest = latest_account_consent(db, user["id"])
+                return {
+                    "consents": events[:50],
+                    "next_offset": offset + 50 if len(events) > 50 else None,
+                    "account_consent_granted": bool(latest and latest["action"] == "consented"),
+                    "missing": missing_account_documents(db, user["id"]),
+                    "save_transcripts": self.store.saves_transcripts(db, user["id"]),
+                }
+
+        @router.get("/export")
+        def export(request: Request):
+            data = SpooledTemporaryFile(max_size=1024 * 1024, dir=self.temp_directory)
+
+            def write(value):
+                data.write(json.dumps(value, ensure_ascii=False, allow_nan=False).encode("utf-8"))
+
+            try:
+                with self.transaction(request) as (db, user):
+                    owner = user["id"]
+                    data.write(b'{"profile":')
+                    write(dict(user))
+                    data.write(b',"save_transcripts":')
+                    write(self.store.saves_transcripts(db, owner))
+                    for field in ("consents", "experiments", "notes"):
+                        data.write(b',')
+                        write(field)
+                        data.write(b':[')
+                        if field == "consents":
+                            rows = db.execute("""SELECT event_id, purpose, document_id, version, sha256, action, created_at
+                                                 FROM consent_events WHERE user_id = ? ORDER BY rowid DESC""", (owner,))
+                            records = (dict(row) for row in rows)
+                        else:
+                            records = self.export_pages(db, owner, field)
+                        for index, record in enumerate(records):
+                            if index:
+                                data.write(b',')
+                            write(record)
+                        data.write(b']')
+                    data.write(b'}')
+                data.seek(0)
+            except BaseException:
+                data.close()
+                raise
+
+            async def download():
+                try:
+                    while chunk := await run_in_threadpool(data.read, 64 * 1024):
+                        yield chunk
+                finally:
+                    data.close()
+
+            return StreamingResponse(download(), media_type="application/json",
+                                     headers={"Content-Disposition": 'attachment; filename="audiomask-data.json"'})
+
+        @router.patch("/privacy/transcripts", status_code=204)
+        def change_transcript_preference(data: TranscriptPreference, request: Request):
+            with self.transaction(request, write=True, consent=data.enabled) as (db, user):
+                if data.enabled and missing_account_documents(db, user["id"]):
+                    raise HTTPException(409, "Подтвердите актуальные документы в личном кабинете.")
+                db.execute("""INSERT INTO transcript_preferences VALUES (?,?)
+                              ON CONFLICT(user_id) DO UPDATE SET enabled = excluded.enabled""",
+                           (user["id"], data.enabled))
+
+        @router.delete("/privacy/transcripts", status_code=204)
+        def delete_transcripts(request: Request):
+            with self.transaction(request, write=True) as (db, user):
+                db.execute("""DELETE FROM transcripts WHERE experiment_id IN
+                              (SELECT id FROM experiments WHERE user_id = ?)""", (user["id"],))
+
+        @router.post("/password", status_code=204)
+        def change_password(data: ChangePassword, request: Request):
+            with self.reauthenticate(request, data.current_password) as (db, user):
+                salt = token_bytes(16)
+                hashed = salt.hex() + ":" + password_hash(data.new_password.get_secret_value(), salt)
+                current = token_hash(request.cookies[COOKIE])
+                db.execute("UPDATE users SET password_hash = ? WHERE id = ?", (hashed, user))
+                db.execute("DELETE FROM audio_confirmations WHERE user_id = ? AND binding_hash != ?", (user, current))
+                db.execute("DELETE FROM sessions WHERE user_id = ? AND token_hash != ?", (user, current))
+
+        @router.delete("/profile", status_code=204)
+        def delete_account(data: DeleteAccount, request: Request, response: Response):
+            if not data.confirmed:
+                raise HTTPException(422, "Подтвердите удаление аккаунта.")
+            with self.reauthenticate(request, data.current_password) as (db, user):
+                self.store.delete_account(db, user)
+            self.clear_session_cookie(response)
+
         @router.get("/session")
-        def current(request: Request):
+        def current(request: Request, response: Response):
             user = self.session(request)
+            if user is None and request.cookies.get(COOKIE):
+                self.clear_session_cookie(response)
             return dict(user) if user is not None else None
 
         @router.post("/register", status_code=201)
         def register(data: Registration, request: Request, response: Response):
+            for key, _, _ in ACCOUNT_ACTIONS:
+                validate(getattr(data, key), key)
             self.limit(request)
             try:
                 salt = token_bytes(16)
                 hashed = salt.hex() + ":" + password_hash(data.password.get_secret_value(), salt)
                 with self.store.connect() as db:
+                    db.execute("BEGIN IMMEDIATE")
+                    publish(db)
                     cursor = db.execute("INSERT INTO users(name,email,password_hash) VALUES (?,?,?)",
                                         (data.name, data.email, hashed))
                     user_id = cursor.lastrowid
+                    accept_account(db, user_id)
                     self.set_session(db, request, response, user_id)
             except sqlite3.IntegrityError:
                 raise HTTPException(409, "Эта электронная почта уже используется.") from None
@@ -181,37 +389,52 @@ class Accounts:
                     valid = compare_digest(password_hash(data.password.get_secret_value(), bytes.fromhex(salt)), stored)
                     if not valid or user is None:
                         raise HTTPException(401, "Неверная электронная почта или пароль.")
-                    self.set_session(db, request, response, user["id"])
-                    return {key: user[key] for key in ("id", "name", "email")}
+                    db.execute("BEGIN IMMEDIATE")
+                    current = db.execute(
+                        "SELECT id, name, email FROM users WHERE id = ? AND email = ? AND password_hash = ?",
+                        (user["id"], data.email, user["password_hash"]),
+                    ).fetchone()
+                    if current is None:
+                        raise HTTPException(401, "Неверная электронная почта или пароль.")
+                    self.set_session(db, request, response, current["id"])
+                    return {key: current[key] for key in ("id", "name", "email")}
             finally:
                 self.hash_slots.release()
 
         @router.post("/logout", status_code=204)
         def logout(request: Request, response: Response):
             with self.store.connect() as db:
-                db.execute("DELETE FROM sessions WHERE token_hash = ?", (token_hash(request.cookies.get(COOKIE, "")),))
-            response.delete_cookie(COOKIE, path="/api", secure=self.secure_cookie, httponly=True, samesite="strict")
+                db.execute("BEGIN IMMEDIATE")
+                self.revoke_session(db, token_hash(request.cookies.get(COOKIE, "")))
+            self.clear_session_cookie(response)
 
         @router.patch("/profile")
         def profile(data: Profile, request: Request):
-            user = self.require(request)
-            with self.store.connect() as db:
+            with self.transaction(request, write=True, consent=True) as (db, user):
                 db.execute("UPDATE users SET name = ? WHERE id = ?", (data.name, user["id"]))
             return dict(user, name=data.name)
 
         @router.get("/dashboard")
-        def dashboard(request: Request):
-            return self.store.dashboard(self.require(request)["id"])
+        def dashboard(request: Request, offset: int = Query(0, ge=0, le=2_147_483_647),
+                      notes_offset: int = Query(0, ge=0, le=2_147_483_647),
+                      limit: int = Query(20, ge=1, le=50), linked_notes: bool = False, summary: bool = False):
+            with self.transaction(request) as (db, user):
+                page = self.store.dashboard(user["id"], db=db, limit=limit, offset=offset,
+                                            notes_offset=notes_offset, linked_notes=linked_notes)
+                if summary:
+                    page["summary"] = self.store.overview(db, user["id"])
+                return page
 
         @router.delete("/experiments/{experiment_id}", status_code=204)
         def delete_experiment(experiment_id: UUID, request: Request):
-            if not self.store.delete_experiment(self.require(request)["id"], str(experiment_id)):
-                raise HTTPException(404, "Эксперимент не найден.")
+            with self.transaction(request, write=True) as (db, user):
+                if not self.store.delete_experiment(user["id"], str(experiment_id), db=db):
+                    raise HTTPException(404, "Эксперимент не найден.")
 
         def save_note(data, request, note_id=None):
-            user = self.require(request)
             experiment_id = str(data.experiment_id) if data.experiment_id else None
-            saved = self.store.save_note(user["id"], data.text, experiment_id, note_id)
+            with self.transaction(request, write=True, consent=True) as (db, user):
+                saved = self.store.save_note(user["id"], data.text, experiment_id, note_id, db=db)
             if saved is None:
                 raise HTTPException(404, "Заметка или эксперимент не найдены.")
             return {"id": saved}
@@ -226,8 +449,15 @@ class Accounts:
 
         @router.delete("/notes/{note_id}", status_code=204)
         def delete_note(note_id: UUID, request: Request):
-            if not self.store.delete_note(self.require(request)["id"], str(note_id)):
-                raise HTTPException(404, "Заметка не найдена.")
+            with self.transaction(request, write=True) as (db, user):
+                if not self.store.delete_note(user["id"], str(note_id), db=db):
+                    raise HTTPException(404, "Заметка не найдена.")
 
         return router
+
+
+
+
+
+
 

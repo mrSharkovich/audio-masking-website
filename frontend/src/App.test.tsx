@@ -1,10 +1,11 @@
-﻿import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, expect, it, vi } from 'vitest';
 import { App } from './App';
 import type { AudioAdapters } from './types/audio';
 import { maskingTestNotice } from './types/audio';
 import { readBytes, syntheticWav } from './test/audio';
+import { confirmAudio, legalCatalog } from './test/legal';
 
 beforeEach(() => {
   window.history.replaceState(null, '', '/process');
@@ -22,9 +23,9 @@ it('navigates pages and history, keeps the theme and resets it on a fresh mount'
   expect(window.location.pathname).toBe('/process');
   expect(screen.getByLabelText('Аудиофайл')).toBeInTheDocument();
   for (const [name, path] of [['Как это работает', '/how-it-works'], ['О проекте', '/about'], ['Главная', '/']]) {
-    await user.click(within(screen.getByRole('navigation')).getByRole('link', { name }));
+    await user.click(within(screen.getByRole('navigation', { name: 'Основная навигация' })).getByRole('link', { name }));
     expect(window.location.pathname).toBe(path);
-    expect(within(screen.getByRole('navigation')).getByRole('link', { name })).toHaveAttribute('aria-current', 'page');
+    expect(within(screen.getByRole('navigation', { name: 'Основная навигация' })).getByRole('link', { name })).toHaveAttribute('aria-current', 'page');
     expect(document.documentElement.dataset.theme).toBe('dark');
     expect(screen.queryByLabelText('Аудиофайл')).not.toBeInTheDocument();
   }
@@ -218,9 +219,9 @@ it('preserves language and theme through navigation and resets language on fresh
   await user.click(screen.getByLabelText('English'));
   expect(screen.getByText(/Модель:/)).toHaveTextContent('Whisper small multilingual');
   await user.click(screen.getByRole('button', { name: 'Тёмная тема' }));
-  await user.click(within(screen.getByRole('navigation')).getByRole('link', { name: 'О проекте' }));
+  await user.click(within(screen.getByRole('navigation', { name: 'Основная навигация' })).getByRole('link', { name: 'О проекте' }));
   expect(screen.queryByText('К рабочей области')).not.toBeInTheDocument();
-  await user.click(within(screen.getByRole('navigation')).getByRole('link', { name: 'Обработка' }));
+  await user.click(within(screen.getByRole('navigation', { name: 'Основная навигация' })).getByRole('link', { name: 'Обработка' }));
   expect(screen.getByLabelText('English')).toBeChecked();
   expect(document.documentElement.dataset.theme).toBe('dark');
   view.unmount();
@@ -239,6 +240,8 @@ it.each(['test', 'real'] as const)('processes %s results, plays both files and t
   const base64 = btoa(String.fromCharCode(...bytes));
   const fetcher = vi.fn<typeof fetch>(async (url) => {
     if (url === '/api/masking/status') return Response.json({ available: true, test_mode: test, notice });
+    if (url === '/api/account/legal/documents') return Response.json(legalCatalog);
+    if (url === '/api/account/legal/audio') return Response.json({ token: 'fixture-token' });
     if (url === '/api/asr/transcribe') return Response.json({ model: 'gigaam-multi', language: 'ru', text: 'Текст тестовой копии' });
     if (url === '/api/quality/status') return Response.json({
       metrics: { PESQ: { status: 'available' }, ViSQOL: { status: 'available' }, ViSQOL_LATTICE: { status: 'unavailable' } },
@@ -272,6 +275,7 @@ it.each(['test', 'real'] as const)('processes %s results, plays both files and t
   expect(matrix).toHaveValue('64');
   await user.selectOptions(mode, 'one-sided');
   await user.selectOptions(matrix, '128');
+  await confirmAudio(user);
   await user.click(screen.getByRole('button', { name: test ? /Запустить тестовую обработку/ : /Начать маскирование/ }));
   expect(await screen.findByRole('heading', { name: test ? 'Результат тестовой обработки' : 'Результат обработки' })).toBeInTheDocument();
   expectStages(...resultStages(test ? 'Результат тестовой обработки' : 'Результат обработки'));
@@ -328,13 +332,18 @@ it('cancels an active masking request and never renders a late result', async ()
   const fetcher = vi.fn<typeof fetch>((url) => url === '/api/masking/status'
     ? Promise.resolve(Response.json({ test_mode: true, notice: maskingTestNotice }))
     : url === '/api/quality/status' ? Promise.resolve(Response.json({ metrics: {} }))
+    : url === '/api/account/legal/documents' ? Promise.resolve(Response.json(legalCatalog))
+    : url === '/api/account/legal/audio' ? Promise.resolve(Response.json({ token: 'fixture-token' }))
+    : url === '/api/account/session' ? Promise.resolve(Response.json(null))
     : new Promise((resolve) => { finish = resolve; }));
   vi.stubGlobal('fetch', fetcher);
   const user = userEvent.setup();
   render(<App />);
   await screen.findByText(testBanner);
   selectFile('fixture.wav');
+  await confirmAudio(user);
   await user.click(screen.getByRole('button', { name: /Запустить тестовую обработку/ }));
+  await waitFor(() => expect(fetcher.mock.calls.filter(([url]) => url === '/api/masking/process')).toHaveLength(1));
   const form = screen.getByRole('form', { name: 'Форма маскирования' });
   expect(within(form).getByRole('status')).toHaveTextContent('Идёт обработка аудио…');
   expectStages(...formStages);
@@ -362,6 +371,8 @@ it('preserves transcripts across tools and masking attempts until the recording 
   vi.spyOn(HTMLMediaElement.prototype, 'pause').mockImplementation(() => {});
   vi.stubGlobal('fetch', vi.fn<typeof fetch>(async (url) => url === '/api/quality/status'
     ? Response.json({ metrics: { PESQ: { status: 'available' }, ViSQOL: { status: 'available' }, ViSQOL_LATTICE: { status: 'available' } } })
+    : url === '/api/account/legal/documents' ? Response.json(legalCatalog)
+    : url === '/api/account/legal/audio' ? Response.json({ token: 'fixture-token' })
     : Response.json({ comparisons: { masked: { PESQ: { status: 'success', value: 4 } } } })));
   const services = adapters();
   const processed = {
@@ -395,6 +406,7 @@ it('preserves transcripts across tools and masking attempts until the recording 
   expect(await screen.findByText('Текст: demasked.wav')).toBeVisible();
   await user.selectOptions(screen.getByRole('combobox', { name: 'Аудиозапись' }), 'masked');
   await user.click(screen.getByLabelText('Исходная ↔ Демаскированная'));
+  await confirmAudio(user);
   await user.click(screen.getByRole('button', { name: 'Оценить качество' }));
   expect(await screen.findByText('Высокое качество')).toBeVisible();
   expect(screen.getByText('Текст: masked.wav')).toBeVisible();
@@ -445,9 +457,9 @@ it('aborts the old request on navigation and leaves the new workspace usable', a
   await screen.findByText(testBanner);
   selectFile('old.wav');
   await user.click(screen.getByRole('button', { name: /Запустить тестовую обработку/ }));
-  await user.click(within(screen.getByRole('navigation')).getByRole('link', { name: 'О проекте' }));
+  await user.click(within(screen.getByRole('navigation', { name: 'Основная навигация' })).getByRole('link', { name: 'О проекте' }));
   expect(run.mock.calls[0][3]?.aborted).toBe(true);
-  await user.click(within(screen.getByRole('navigation')).getByRole('link', { name: 'Обработка' }));
+  await user.click(within(screen.getByRole('navigation', { name: 'Основная навигация' })).getByRole('link', { name: 'Обработка' }));
   await screen.findByText(testBanner);
   selectFile('current.wav');
   await user.click(screen.getByRole('button', { name: /Запустить тестовую обработку/ }));

@@ -10,7 +10,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from fastapi.testclient import TestClient
+from legal_fixtures import ConfirmedAudioClient
 
 from app.asr import AsrUnavailable, GigaAMAdapter, WhisperAdapter
 from app.config import ModelRuntime, Settings
@@ -32,12 +32,12 @@ class ProcessTests(unittest.TestCase):
         self.mode.write_text("success")
         self.ffmpeg = self.root / "selected ffmpeg stub.exe"
         self.ffmpeg.write_bytes(b"test-only stub, not executed")
-        self.settings = Settings(temp_directory=self.uploads, worker_timeout_seconds=2, ffmpeg_path=self.ffmpeg)
+        self.settings = Settings(temp_directory=self.uploads, account_database=self.root / "accounts.sqlite3", worker_timeout_seconds=2, ffmpeg_path=self.ffmpeg)
         runtime = ModelRuntime(Path(sys.executable), self.weights)
         script = Path(__file__).parent.resolve() / "fake_worker.py"
         self.adapters = {"gigaam-multi": GigaAMAdapter(runtime, self.settings, worker=script),
                          "whisper": WhisperAdapter(runtime, self.settings, worker=script)}
-        self.client = TestClient(create_app(self.settings, self.adapters))
+        self.client = ConfirmedAudioClient(create_app(self.settings, self.adapters))
         self.addCleanup(self.client.close)
 
     def post(self, language="ru", payload=None, client=None):
@@ -118,7 +118,7 @@ class ProcessTests(unittest.TestCase):
         for runtime in [ModelRuntime(), ModelRuntime(self.root / "missing.exe", self.weights),
                         ModelRuntime(Path(sys.executable), self.root / "missing weights"),
                         ModelRuntime(Path("relative/python.exe"), self.weights)]:
-            with TestClient(create_app(replace(self.settings, gigaam=runtime))) as client:
+            with ConfirmedAudioClient(create_app(replace(self.settings, gigaam=runtime))) as client:
                 self.assertEqual(self.post(client=client).status_code, 503)
         with self.assertRaises(AsrUnavailable):
             self.adapters["whisper"].transcribe(self.root / "a.wav", "ru")
@@ -126,7 +126,7 @@ class ProcessTests(unittest.TestCase):
 
     def test_missing_ffmpeg_returns_specific_error_without_starting_worker(self):
         for path in [None, Path("relative.exe"), self.root / "missing.exe"]:
-            with TestClient(create_app(replace(self.settings, ffmpeg_path=path),
+            with ConfirmedAudioClient(create_app(replace(self.settings, ffmpeg_path=path),
                                       {"gigaam-multi": GigaAMAdapter(self.adapters["gigaam-multi"].runtime,
                                         replace(self.settings, ffmpeg_path=path), worker=self.adapters["gigaam-multi"].worker)})) as client:
                 response = self.post(client=client)
@@ -139,7 +139,7 @@ class ProcessTests(unittest.TestCase):
     def test_whisper_does_not_require_ffmpeg(self):
         settings = replace(self.settings, ffmpeg_path=None)
         adapter = WhisperAdapter(self.adapters["whisper"].runtime, settings, worker=self.adapters["whisper"].worker)
-        with TestClient(create_app(settings, {"whisper": adapter})) as client:
+        with ConfirmedAudioClient(create_app(settings, {"whisper": adapter})) as client:
             self.assertEqual(self.post("en", client=client).status_code, 200)
         self.assertClean()
 

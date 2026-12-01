@@ -24,6 +24,7 @@ export function useWorkspace(adapter: MaskingAdapter) {
     if (!isSupportedAudioFile(file)) { setError(unsupportedAudioTitle); return; }
     revision.current++;
     setSource(file); setResult(null); setView('form'); setError('');
+    return true;
   };
   const clear = () => {
     if (lock.current) return;

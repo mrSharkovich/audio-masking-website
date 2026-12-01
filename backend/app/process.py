@@ -110,7 +110,8 @@ class WindowsJob:
 
 
 def run_worker(python: Path, script: Path, request: dict, *, timeout: float,
-               output_limit: int, cpu_threads: int, ffmpeg: Path | None = None) -> dict:
+               output_limit: int, cpu_threads: int, ffmpeg: Path | None = None,
+               checkpoint: Callable[[], None] | None = None) -> dict:
     env = os.environ.copy()
     env.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", HF_DATASETS_OFFLINE="1",
                HF_HUB_DISABLE_TELEMETRY="1", DO_NOT_TRACK="1", CUDA_VISIBLE_DEVICES="",
@@ -124,7 +125,7 @@ def run_worker(python: Path, script: Path, request: dict, *, timeout: float,
             env["PATH"] += os.pathsep + inherited_path
     returncode, output = run_worker_process(
         [str(python), "-I", "-u", str(script)], script.parent, request,
-        timeout=timeout, output_limit=output_limit, env=env,
+        timeout=timeout, output_limit=output_limit, env=env, checkpoint=checkpoint,
     )
     if returncode == 4:
         raise WorkerFfmpegUnavailable()
@@ -255,3 +256,4 @@ def decode_worker_json(output: bytearray) -> dict:
         return result
     except (UnicodeError, ValueError) as exc:
         raise WorkerFailed() from exc
+

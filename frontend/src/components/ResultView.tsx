@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import type { RefObject } from 'react';
 import type { AudioResult } from '../types/audio';
-import type { QualityProbe } from '../adapters/httpQuality';
+import type { QualityEvaluationAdapter, QualityProbe } from '../adapters/httpQuality';
 import { maskingTestNotice } from '../types/audio';
 import { useObjectUrl } from '../hooks/useObjectUrl';
 import { AudioPlayer } from './AudioPlayer';
@@ -11,6 +11,7 @@ import { QualityPanel } from './QualityPanel';
 interface Props {
   result: AudioResult;
   source: File;
+  qualityAdapter?: QualityEvaluationAdapter;
   qualityProbe?: QualityProbe;
   headingRef: RefObject<HTMLHeadingElement | null>;
   onForm: () => void;
@@ -78,7 +79,7 @@ export function ResultView(props: Props) {
       <button className="button secondary" type="button" onClick={props.onNew}>Загрузить другой файл</button>
     </div>
     <div className="additional-tools" key={props.result.id}>
-      <QualityPanel experimentId={props.result.experimentId} testMode={Boolean(test)} probe={props.qualityProbe} recordingNames={{
+      <QualityPanel adapter={props.qualityAdapter} experimentId={props.result.experimentId} testMode={Boolean(test)} probe={props.qualityProbe} recordingNames={{
         original: props.source.name, masked: props.result.fileName, demasked: details?.demaskedFileName,
       }} recordings={details ? {
         original: props.source, masked: props.result.audio, demasked: details.demasked,

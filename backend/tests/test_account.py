@@ -6,7 +6,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from fastapi.testclient import TestClient
+from legal_fixtures import ConfirmedAudioClient, choices
 
 from app.account import COOKIE
 from app.config import Settings
@@ -35,13 +35,15 @@ class AccountTests(unittest.TestCase):
 
     def new_client(self):
         adapters = {"gigaam-multi": RecordingAdapter(), "whisper": RecordingAdapter()}
-        client = TestClient(create_app(self.settings, adapters), base_url="https://localhost",
+        client = ConfirmedAudioClient(create_app(self.settings, adapters), base_url="https://localhost",
                             client=("127.0.0.1", 50000), headers=HEADERS)
         self.addCleanup(client.close)
         return client
 
     def register(self, client=None, **overrides):
-        response = (client or self.client).post(API + "register", json={**CREDENTIALS, **overrides})
+        client = client or self.client
+        confirmations = choices(client, consent="consent", terms="terms")
+        response = client.post(API + "register", json={**CREDENTIALS, **overrides, **confirmations})
         self.assertEqual(response.status_code, 201, response.text)
         return response
 
@@ -69,7 +71,8 @@ class AccountTests(unittest.TestCase):
             self.assertIn(attribute, secure_cookie)
         self.assertEqual(registration.headers["cache-control"], "no-store")
         self.assertEqual(self.client.get(API + "session").json()["email"], CREDENTIALS["email"])
-        self.assertEqual(self.client.post(API + "register", json=CREDENTIALS).status_code, 409)
+        confirmations = choices(self.client, consent="consent", terms="terms")
+        self.assertEqual(self.client.post(API + "register", json={**CREDENTIALS, **confirmations}).status_code, 409)
         token = self.client.cookies.get(COOKIE)
         with closing(sqlite3.connect(self.database)) as db, db:
             self.assertNotIn(CREDENTIALS["password"], db.execute("SELECT password_hash FROM users").fetchone()[0])
@@ -89,7 +92,10 @@ class AccountTests(unittest.TestCase):
         guest = self.mask()
         self.assertEqual(guest.status_code, 200, guest.text)
         self.assertNotIn("experiment_id", guest.json())
-        self.assertFalse(self.database.exists())
+        with closing(sqlite3.connect(self.database)) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM users").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT count(*) FROM experiments").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT count(*) FROM consent_events WHERE guest_id IS NOT NULL").fetchone()[0], 2)
         self.register()
         self.assertEqual(self.dashboard()["experiments"], [])
         self.assertEqual(self.mask(audio=b"invalid").status_code, 503)
@@ -101,6 +107,7 @@ class AccountTests(unittest.TestCase):
 
     def test_persistent_history_three_pairs_transcripts_and_isolation(self):
         self.register()
+        self.assertEqual(self.client.patch(API + "privacy/transcripts", json={"enabled": True}).status_code, 204)
         response = self.mask()
         self.assertEqual(response.status_code, 200, response.text)
         mask = response.json()
@@ -144,6 +151,7 @@ class AccountTests(unittest.TestCase):
 
     def test_standalone_transcript_and_note_crud(self):
         self.register()
+        self.assertEqual(self.client.patch(API + "privacy/transcripts", json={"enabled": True}).status_code, 204)
         response = self.client.post("/api/asr/transcribe", data={"language": "ru"},
                                     files={"file": ("source.wav", wav())})
         self.assertEqual(response.status_code, 200)

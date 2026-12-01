@@ -8,6 +8,9 @@ import { AccountPage } from './pages/AccountPage';
 import { currentAccount, type AccountUser } from './adapters/httpAccount';
 import type { AudioAdapters, AudioLanguage } from './types/audio';
 
+import { legalLinks } from './adapters/httpLegal';
+import { LegalLinks, LegalPage } from './components/LegalDocuments';
+
 const pages = [
   { path: '/', label: 'Главная' },
   { path: '/process', label: 'Обработка' },
@@ -15,6 +18,8 @@ const pages = [
   { path: '/about', label: 'О проекте' },
   { path: '/account', label: 'Личный кабинет' },
 ];
+
+const routes = [...pages, ...legalLinks.map(({ id, label }) => ({ path: `/${id}`, label }))];
 
 function Brand() {
   return <a className="brand" href="/" aria-label="AudioMask — на главную"><span>AudioMask</span></a>;
@@ -42,7 +47,7 @@ export function App({ adapters }: { adapters?: AudioAdapters }) {
     return () => window.removeEventListener('popstate', onPopState);
   }, []);
   useEffect(() => {
-    document.title = `${pages.find((page) => page.path === path)?.label ?? 'Страница не найдена'} — AudioMask`;
+    document.title = `${routes.find((page) => page.path === path)?.label ?? 'Страница не найдена'} — AudioMask`;
     if (previousPath.current !== path) {
       main.current?.focus();
       const target = document.getElementById(window.location.hash.slice(1));
@@ -56,13 +61,14 @@ export function App({ adapters }: { adapters?: AudioAdapters }) {
     const anchor = (event.target as Element).closest('a');
     if (!anchor || anchor.target || anchor.hasAttribute('download')) return;
     const url = new URL(anchor.href);
-    if (url.origin !== window.location.origin || !pages.some((page) => page.path === url.pathname)) return;
+    if (url.origin !== window.location.origin || !routes.some((page) => page.path === url.pathname)) return;
     if (url.pathname === path && url.hash) return;
     event.preventDefault();
     if (url.pathname === path) return;
     window.history.pushState(null, '', url.pathname + url.hash);
     setPath(url.pathname);
   }
+  const legal = legalLinks.find(({ id }) => path === `/${id}`);
   return <div onClick={navigate}>
     <a className="skip-link" href="#main-content">К содержимому страницы</a>
     <header className="site-header"><div className="header-inner"><Brand />
@@ -74,8 +80,8 @@ export function App({ adapters }: { adapters?: AudioAdapters }) {
         ? <AccountPage user={user} sessionError={sessionError} onUser={setUser} retry={() => {
           setSessionError('');
           setSessionAttempt((value) => value + 1);
-        }} /> : <section className="workspace-section"><h1>Страница не найдена</h1><a href="/">На главную</a></section>}
+        }} /> : legal ? <LegalPage id={legal.id} /> : <section className="workspace-section"><h1>Страница не найдена</h1><a href="/">На главную</a></section>}
     </main>
-    <footer className="site-footer"><span>AudioMask</span><p>Исследование маскирования аудиозаписей</p></footer>
+    <footer className="site-footer"><span>AudioMask</span><p>Исследование маскирования аудиозаписей</p><LegalLinks /></footer>
   </div>;
 }

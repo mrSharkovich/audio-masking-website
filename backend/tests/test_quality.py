@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from fastapi.testclient import TestClient
+from legal_fixtures import ConfirmedAudioClient, scope_headers
 from httpx import Request
 
 from app.config import Settings
@@ -28,7 +28,7 @@ class QualityTests(unittest.TestCase):
         self.root = Path(directory.name)
         self.uploads = self.root / "uploads"
         self.uploads.mkdir()
-        self.settings = Settings(temp_directory=self.uploads, quality_python=Path(sys.executable))
+        self.settings = Settings(temp_directory=self.uploads, account_database=self.root / "accounts.sqlite3", quality_python=Path(sys.executable))
         self.audio = wav(frames=16000)
         self.files = {name: ("audio.wav", self.audio) for name in ("original", "masked", "demasked")}
 
@@ -54,7 +54,7 @@ class QualityTests(unittest.TestCase):
 
     def test_pads_from_the_same_original_independently_for_all_selected_pairs(self):
         self.set_padding_inputs()
-        with TestClient(self.launch("padding")) as client:
+        with ConfirmedAudioClient(self.launch("padding")) as client:
             response = client.post(EVALUATE, data=ALL_PAIRS, files=self.files)
         self.assertEqual(response.status_code, 200, response.text)
         comparisons = response.json()["comparisons"]
@@ -68,7 +68,7 @@ class QualityTests(unittest.TestCase):
         self.assert_clean()
 
     def test_padding_does_not_bypass_original_minimum_frames(self):
-        with TestClient(self.launch("padding")) as client:
+        with ConfirmedAudioClient(self.launch("padding")) as client:
             for original in (3999, 15999):
                 with self.subTest(original=original):
                     self.set_padding_inputs(original=original)
@@ -90,7 +90,7 @@ class QualityTests(unittest.TestCase):
         for settings, status in (({"max_file_bytes": 100000}, 413),
                                  ({"max_duration_seconds": 4, "max_file_bytes": 125000}, 413),
                                  ({"max_duration_seconds": 4, "max_file_bytes": 200000}, 415)):
-            with self.subTest(status=status), TestClient(create_app(replace(self.settings, **settings))) as client:
+            with self.subTest(status=status), ConfirmedAudioClient(create_app(replace(self.settings, **settings))) as client:
                 response = client.post(EVALUATE, data={"pairs": "masked"}, files=files)
                 self.assertEqual(response.status_code, status, response.text)
             self.assert_clean()
@@ -99,7 +99,7 @@ class QualityTests(unittest.TestCase):
         pairs = {"masked": ("original", "masked"),
                  "demasked": ("original", "demasked"),
                  "masked_demasked": ("masked", "demasked")}
-        with TestClient(self.launch("ordered")) as client:
+        with ConfirmedAudioClient(self.launch("ordered")) as client:
             for selected in ([pair] for pair in pairs):
                 with self.subTest(selected=selected):
                     files = {name: self.files[name] for name in pairs[selected[0]]}
@@ -118,7 +118,7 @@ class QualityTests(unittest.TestCase):
         self.assert_clean()
 
     def test_availability_and_independent_results_after_normalization(self):
-        with TestClient(self.launch()) as client:
+        with ConfirmedAudioClient(self.launch()) as client:
             reply = client.get(STATUS).json()["metrics"]
             self.assertEqual(reply["PESQ"]["status"], "available")
             self.assertEqual(reply["ViSQOL"]["status"], "unavailable")
@@ -135,7 +135,7 @@ class QualityTests(unittest.TestCase):
         self.assert_clean()
 
     def test_unconfigured_metrics_and_input_validation(self):
-        with TestClient(create_app(replace(self.settings, quality_python=None))) as client:
+        with ConfirmedAudioClient(create_app(replace(self.settings, quality_python=None))) as client:
             statuses = client.get(STATUS).json()["metrics"]
             self.assertEqual({item["status"] for item in statuses.values()}, {"unavailable"})
             scores = client.post(EVALUATE, data=TEST_PAIRS, files=self.files).json()["comparisons"]
@@ -148,7 +148,7 @@ class QualityTests(unittest.TestCase):
         self.assert_clean()
 
     def test_duration_mismatch_is_rejected_without_changing_other_pair(self):
-        with TestClient(self.launch()) as client:
+        with ConfirmedAudioClient(self.launch()) as client:
             self.files["masked"] = ("short.wav", wav(frames=15999))
             scores = client.post(EVALUATE, data=TEST_PAIRS, files=self.files).json()["comparisons"]
         self.assertTrue(all(item["status"] == "error" for item in scores["masked"].values()))
@@ -157,7 +157,7 @@ class QualityTests(unittest.TestCase):
 
     def test_worker_timeout_preserves_other_metric(self):
         self.set_padding_inputs()
-        with TestClient(self.launch("slow", quality_timeout_seconds=1)) as client:
+        with ConfirmedAudioClient(self.launch("slow", quality_timeout_seconds=1)) as client:
             scores = client.post(EVALUATE, data=TEST_PAIRS, files=self.files).json()["comparisons"]
         self.assertIn("Истекло время", scores["masked"]["PESQ"]["message"])
         self.assertEqual(scores["demasked"]["ViSQOL"]["status"], "success")
@@ -165,7 +165,7 @@ class QualityTests(unittest.TestCase):
 
     def test_worker_failure_preserves_other_metric_and_hides_stderr(self):
         self.set_padding_inputs()
-        with TestClient(self.launch("crash")) as client:
+        with ConfirmedAudioClient(self.launch("crash")) as client:
             response = client.post(EVALUATE, data=TEST_PAIRS, files=self.files)
         self.assertEqual(response.status_code, 200)
         self.assertNotIn("private worker detail", response.text)
@@ -195,7 +195,8 @@ class QualityTests(unittest.TestCase):
             sent.append(message)
 
         scope = {"type": "http", "path": EVALUATE, "method": "POST", "query_string": b"",
-                 "headers": [(name.lower(), value) for name, value in request.headers.raw]}
+                 "headers": [(name.lower(), value) for name, value in [*request.headers.raw, *scope_headers(app, EVALUATE)]
+                                   if name.lower() != b"host"]}
         asyncio.run(asyncio.wait_for(app(scope, receive, send), timeout=5))
         self.assertEqual(sent[0]["status"], 499)
         self.assert_clean()

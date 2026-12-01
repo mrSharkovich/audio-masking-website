@@ -3,6 +3,7 @@ import wave
 from pathlib import Path
 from shutil import copyfile
 from stat import S_ISREG
+from hashlib import sha256
 from tempfile import TemporaryDirectory
 from typing import BinaryIO, Literal, Protocol
 from collections.abc import Callable
@@ -116,12 +117,14 @@ def process_upload(upload: BinaryIO, mode: MaskingMode, matrix: int, executor: M
         root = Path(directory).resolve()
         source = root / "source.wav"
         size = 0
+        original_digest = sha256()
         with source.open("wb") as target:
             while chunk := upload.read(64 * 1024):
                 checkpoint()
                 size += len(chunk)
                 if size > settings.max_file_bytes:
                     raise UploadTooLarge()
+                original_digest.update(chunk)
                 target.write(chunk)
         if not size:
             raise EmptyUpload()
@@ -131,6 +134,7 @@ def process_upload(upload: BinaryIO, mode: MaskingMode, matrix: int, executor: M
         masked, demasked = root / f"{prefix}masked.wav", root / f"{prefix}demasked.wav"
         applied = executor.process(prepared, mode, matrix, masked, demasked, checkpoint)
         files = {}
+        hashes = {"original": original_digest.hexdigest()}
         for name, path in (("masked", masked), ("demasked", demasked)):
             checkpoint()
             try:
@@ -143,11 +147,14 @@ def process_upload(upload: BinaryIO, mode: MaskingMode, matrix: int, executor: M
                 raise
             except (InvalidAudio, OSError) as exc:
                 raise WorkerFailed() from exc
+            data = path.read_bytes()
+            hashes[name] = sha256(data).hexdigest()
             files[name] = {"file_name": path.name, "media_type": "audio/wav",
-                           "base64": b64encode(path.read_bytes()).decode("ascii")}
+                           "base64": b64encode(data).decode("ascii")}
         checkpoint()
         with wave.open(str(prepared), "rb") as audio:
             duration = audio.getnframes() / audio.getframerate()
-        return {"duration": duration, "test_mode": executor.test_mode, "masking_performed": not executor.test_mode,
+        return {"duration": duration, "_hashes": hashes, "test_mode": executor.test_mode, "masking_performed": not executor.test_mode,
                 "notice": NOTICE if executor.test_mode else None,
                 "mode": mode, "selected_matrix": matrix, "applied_matrix": applied, **files}
+

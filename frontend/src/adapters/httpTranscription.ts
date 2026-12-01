@@ -1,3 +1,4 @@
+import { AudioConfirmationError, type AudioAuthorization } from './httpLegal';
 import { historyHeaders, reportHistoryFailure } from './httpAccount';
 import { asrConfigurations, emptyTranscriptionTitle } from '../types/audio';
 import type { OperationValue, TranscriptionAdapter } from '../types/audio';
@@ -23,8 +24,8 @@ function httpError(status: number, body: unknown): OperationValue<string> {
   }
 }
 
-export function createHttpTranscriptionAdapter({ timeoutMs = 180000, fetcher }: {
-  timeoutMs?: number; fetcher?: typeof fetch;
+export function createHttpTranscriptionAdapter({ timeoutMs = 180000, fetcher, authorize }: {
+  timeoutMs?: number; fetcher?: typeof fetch; authorize?: AudioAuthorization;
 } = {}): TranscriptionAdapter {
   return {
     async transcribe(audio, language, signal, history) {
@@ -43,18 +44,24 @@ export function createHttpTranscriptionAdapter({ timeoutMs = 180000, fetcher }: 
       const send = async (): Promise<OperationValue<string>> => {
         if (!audio.size) return failure('Аудиофайл пуст. Выберите другую запись.');
         controller.signal.throwIfAborted();
+        const confirmation = authorize ? await authorize('asr', controller.signal) : {};
+        controller.signal.throwIfAborted();
         const form = new FormData();
         form.append('file', audio, audio instanceof File ? audio.name : 'audio');
         form.append('language', language);
         const response = await (fetcher ?? fetch)('/api/asr/transcribe', {
           method: 'POST', body: form, signal: controller.signal,
-          headers: historyHeaders(history?.experimentId, history?.recording),
+          headers: { ...historyHeaders(history?.experimentId, history?.recording), ...confirmation },
         });
         reportHistoryFailure(response);
         let body: unknown;
         try { body = await response.json(); }
         catch { if (response.ok) return failure('Сервер вернул некорректный ответ распознавания.'); }
-        if (!response.ok) return httpError(response.status, body);
+        if (!response.ok) {
+          if (object(body) && object(body.error) && body.error.code === 'audio_confirmation_required'
+            && typeof body.error.message === 'string') return failure(body.error.message);
+          return httpError(response.status, body);
+        }
         if (!object(body) || body.language !== language || body.model !== asrConfigurations[language].model || typeof body.text !== 'string') {
           return failure('Сервер вернул некорректный ответ распознавания.');
         }
@@ -63,9 +70,10 @@ export function createHttpTranscriptionAdapter({ timeoutMs = 180000, fetcher }: 
       };
       try {
         return await Promise.race([send(), cancellation]);
-      } catch {
+      } catch (error) {
         if (timedOut) return failure('Истекло время ожидания ответа backend. Повторите запрос позже.');
         if (controller.signal.aborted) return failure('Запрос распознавания отменён.');
+        if (error instanceof AudioConfirmationError) return failure(error.message);
         return failure('Не удалось связаться с локальным backend. Проверьте, что сервер запущен.');
       } finally {
         clearTimeout(timer);

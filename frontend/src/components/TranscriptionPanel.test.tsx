@@ -1,3 +1,4 @@
+import { confirmAudio, legalCatalog } from '../test/legal';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { expect, it, vi } from 'vitest';
@@ -364,6 +365,8 @@ it('uses default HTTP adapter in App and never shows fake text after a server er
   const fetcher = vi.fn<typeof fetch>(async (url) => {
     if (url === '/api/account/session') return Response.json(null);
     if (url === '/api/masking/status') return Response.json({ available: false, test_mode: false, notice: null });
+    if (url === '/api/account/legal/documents') return Response.json(legalCatalog);
+    if (url === '/api/account/legal/audio') return Response.json({ token: 'fixture-token' });
     if (url === '/api/asr/transcribe') {
       return Response.json({ error: { code: 'asr_unavailable', message: 'private/path' }, text: 'FAKE TEXT' }, { status: 503 });
     }
@@ -373,14 +376,15 @@ it('uses default HTTP adapter in App and never shows fake text after a server er
   render(<App />);
   fireEvent.change(screen.getByLabelText('Аудиофайл'), { target: { files: [syntheticWav()] } });
   await waitFor(() => {
-    expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(fetcher).toHaveBeenCalledTimes(3);
     expect(fetcher).toHaveBeenCalledWith('/api/account/session', expect.objectContaining({ method: 'GET', cache: 'no-store' }));
     expect(fetcher).toHaveBeenCalledWith('/api/masking/status', expect.objectContaining({ cache: 'no-store' }));
   });
+  await confirmAudio(userEvent.setup());
   fireEvent.click(screen.getByRole('button', { name: 'Запустить транскрибацию' }));
   expect(await screen.findByText('Локальная ASR-модель пока не подключена или недоступна.')).toBeInTheDocument();
-  expect(fetcher).toHaveBeenCalledTimes(3);
-  expect(fetcher).toHaveBeenNthCalledWith(3, '/api/asr/transcribe', expect.objectContaining({
+  expect(fetcher).toHaveBeenCalledTimes(5);
+  expect(fetcher).toHaveBeenNthCalledWith(5, '/api/asr/transcribe', expect.objectContaining({
     method: 'POST', body: expect.any(FormData),
   }));
   expect(screen.queryByText('FAKE TEXT')).not.toBeInTheDocument();

@@ -1,3 +1,4 @@
+import { AudioConfirmationError, type AudioAuthorization } from './httpLegal';
 import { historyHeaders, reportHistoryFailure } from './httpAccount';
 import { maskingTestNotice, matrixSizes } from '../types/audio';
 import type { AudioResult, MaskingAdapter, MatrixSize, OperationValue } from '../types/audio';
@@ -39,8 +40,8 @@ async function readWav(value: unknown, name: string, signal: AbortSignal): Promi
   return new Blob(parts, { type: 'audio/wav' });
 }
 
-export function createHttpMaskingAdapter({ timeoutMs = 45000, fetcher }: {
-  timeoutMs?: number; fetcher?: typeof fetch;
+export function createHttpMaskingAdapter({ timeoutMs = 45000, fetcher, authorize }: {
+  timeoutMs?: number; fetcher?: typeof fetch; authorize?: AudioAuthorization;
 } = {}): MaskingAdapter {
   return {
     async available(signal) {
@@ -62,18 +63,24 @@ export function createHttpMaskingAdapter({ timeoutMs = 45000, fetcher }: {
       let timedOut = false;
       const timer = setTimeout(() => { timedOut = true; abort(); }, timeoutMs);
       try {
+        const confirmation = authorize ? await authorize('masking', controller.signal) : {};
+        controller.signal.throwIfAborted();
         const form = new FormData();
         form.append('file', source);
         form.append('mode', options.mode);
         form.append('matrix', String(options.matrix));
         const response = await (fetcher ?? fetch)('/api/masking/process', {
-          method: 'POST', body: form, signal: controller.signal, headers: historyHeaders(),
+          method: 'POST', body: form, signal: controller.signal, headers: { ...historyHeaders(), ...confirmation },
         });
         controller.signal.throwIfAborted();
         reportHistoryFailure(response);
         const body: unknown = await response.json().catch(() => null);
         controller.signal.throwIfAborted();
-        if (!response.ok) return httpError(response.status, body);
+        if (!response.ok) {
+          if (object(body) && object(body.error) && body.error.code === 'audio_confirmation_required'
+            && typeof body.error.message === 'string') return failure(body.error.message);
+          return httpError(response.status, body);
+        }
         const test = object(body) && body.test_mode === true && body.masking_performed === false && body.notice === maskingTestNotice;
         const real = object(body) && body.test_mode === false && body.masking_performed === true && body.notice === null;
         if (!object(body) || (!test && !real)
@@ -88,9 +95,10 @@ export function createHttpMaskingAdapter({ timeoutMs = 45000, fetcher }: {
         return { status: 'success', value: { id: crypto.randomUUID(), audio, fileName, demonstration: test,
           ...(typeof body.experiment_id === 'string' ? { experimentId: body.experiment_id } : {}),
           ...(test ? { testMasking: details } : { masking: details }) } };
-      } catch {
+      } catch (error) {
         if (timedOut) return failure('Истекло время ожидания обработки.');
         if (controller.signal.aborted) return failure('Запрос обработки отменён.');
+        if (error instanceof AudioConfirmationError) return failure(error.message);
         return failure('Не удалось получить результат от локального backend.');
       } finally {
         clearTimeout(timer);

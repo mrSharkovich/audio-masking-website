@@ -1,4 +1,5 @@
 from collections.abc import Callable
+from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import BoundedSemaphore, Event
@@ -164,7 +165,7 @@ def quality_router(settings: Settings, output_limit: int, accounts=None) -> APIR
     async def execute(request: Request, operation, save=None):
         if not slot.acquire(blocking=False):
             return error(503, "quality_busy", "Сервис оценки занят. Повторите запрос позже.")
-        cancelled = Event()
+        cancelled = getattr(request.state, "audio_cancelled", None) or Event()
 
         def checkpoint():
             if cancelled.is_set():
@@ -226,6 +227,14 @@ def quality_router(settings: Settings, output_limit: int, accounts=None) -> APIR
                         or any(not isinstance(form[name], UploadFile) for name in needed)):
                     raise HTTPException(422)
 
+                linked = accounts is not None and "x-audiomask-experiment" in request.headers
+                experiment = accounts.experiment_id(request) if linked else None
+                user = await accounts.audio_user(request) if linked else None
+                if user is not None and experiment is None:
+                    request.state.history_failed = True
+                    user = None
+                hashes = {}
+
                 def operation(checkpoint):
                     def preparation_checkpoint():
                         checkpoint()
@@ -233,17 +242,29 @@ def quality_router(settings: Settings, output_limit: int, accounts=None) -> APIR
                             raise TimeoutError()
 
                     uploads = {name: form[name] for name in RECORDINGS if name in needed}
+                    if user is not None:
+                        for name, upload in uploads.items():
+                            digest = sha256()
+                            remaining = settings.max_file_bytes if name == "original" else output_limit
+                            while chunk := upload.file.read(64 * 1024):
+                                preparation_checkpoint()
+                                remaining -= len(chunk)
+                                if remaining < 0:
+                                    raise UploadProblem(413, "upload_too_large", "Аудиофайл превышает допустимый размер.")
+                                digest.update(chunk)
+                            hashes[name] = digest.hexdigest()
+                            upload.file.seek(0)
                     return evaluate_uploads(uploads, pairs, settings, output_limit, checkpoint, preparation_checkpoint)
-
-                experiment = accounts.experiment_id(request) if accounts else None
-                user = await accounts.audio_user(request) if experiment else None
 
                 async def save(result):
                     if user is not None:
-                        await accounts.record(request, accounts.store.quality, user, experiment, result["comparisons"])
+                        await accounts.record(request, accounts.store.quality, user, experiment, result["comparisons"], hashes)
 
                 return await execute(request, operation, save)
         except HTTPException:
             return error(422, "invalid_form", "Передайте по одному аудиофайлу для каждой записи в выбранных парах.")
 
     return router
+
+
+

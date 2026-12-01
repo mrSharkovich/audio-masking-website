@@ -1,4 +1,4 @@
-# AudioMask — локальный ASR API
+# AudioMask — локальный API обработки аудио
 
 Настройка личного кабинета, схема SQLite и API описаны в [руководстве по личному кабинету](docs/account.md).
 
@@ -16,7 +16,7 @@ Whisper small и русской речи через GigaAM-Multilingual CTC 220M
 ## Установка и запуск на Windows
 
 Из корня проекта в PowerShell. Команды установки приведены для выполнения
-после отдельного разрешения на зависимости; агент их не выполнял.
+для локального окружения. Перед запуском выберите отдельный абсолютный путь к учебной SQLite и создайте выделенный каталог временных файлов по [инструкции кабинета](docs/account.md).
 
 ```powershell
 cd backend
@@ -25,11 +25,23 @@ py -3.11 -m venv .venv
 .\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
-Сервер слушает только loopback. Проверка из другого окна:
+В этом примере сервер слушает loopback. Без явно настроенной SQLite доступен health, а кабинет и выдача аудиоразрешений возвращают 503. Проверка из другого окна:
 
 ```powershell
 Invoke-RestMethod http://127.0.0.1:8000/api/health
-curl.exe -X POST http://127.0.0.1:8000/api/asr/transcribe -F "language=ru" -F "file=@sample.wav"
+# Используйте синтетический WAV и подтвердите обработку перед отправкой.
+$api = "http://127.0.0.1:8000"
+$legal = "$api/api/account/legal"
+$headers = @{ "X-AudioMask-Request" = "1" }
+$documents = Invoke-RestMethod "$legal/documents"
+function Get-AudioChoice($id) {
+    $document = $documents | Where-Object { $_.document_id -eq $id }
+    @{ confirmed = $true; version = $document.version; sha256 = $document.sha256 }
+}
+$choice = @{ consent = (Get-AudioChoice "audio-consent"); materials = (Get-AudioChoice "audio-policy"); operation = "asr" }
+$confirmation = Invoke-RestMethod "$legal/audio" -Method Post -Headers $headers -ContentType "application/json" -Body ($choice | ConvertTo-Json) -SessionVariable guestSession
+$guest = $guestSession.Cookies.GetCookies([uri]"$api/api/asr/transcribe")["audiomask_guest"].Value
+curl.exe "$api/api/asr/transcribe" -H "X-AudioMask-Request: 1" -H "X-AudioMask-Audio-Confirmation: $($confirmation.token)" --cookie "audiomask_guest=$guest" -F "language=ru" -F "file=@sample.wav"
 ```
 
 `sample.wav` — собственный локальный WAV допустимого формата. До подключения
@@ -153,7 +165,12 @@ $env:AUDIOMASK_MAX_DURATION_SECONDS = "300"
 | --- | --- |
 | `AUDIOMASK_MAX_FILE_BYTES` | Положительный лимит размера файла |
 | `AUDIOMASK_MAX_DURATION_SECONDS` | Положительный лимит длительности |
-| `AUDIOMASK_TEMP_DIRECTORY` | Необязательный существующий доступный для записи каталог; иначе системный temp |
+| `AUDIOMASK_ENV` | `development` для локального режима или `production` для режима развёртывания |
+| `AUDIOMASK_ACCOUNT_DATABASE` | Абсолютный путь рабочей SQLite за пределами репозитория |
+| `AUDIOMASK_TEST_DATABASE` | Отдельный абсолютный путь SQLite с тестовыми данными, только в development |
+| `AUDIOMASK_ACCOUNT_SECURE_COOKIE` | 0/1, в production требуется 1 и устанавливается по умолчанию |
+| `AUDIOMASK_BACKEND_URL` | Адрес backend для Vite proxy. Настраивается в окружении frontend |
+| `AUDIOMASK_TEMP_DIRECTORY` | Существующий абсолютный выделенный каталог, обязателен при выбранной SQLite |
 | `AUDIOMASK_GIGAAM_PYTHON` | Python отдельного окружения GigaAM |
 | `AUDIOMASK_GIGAAM_WEIGHTS` | Локальные веса GigaAM |
 | `AUDIOMASK_WHISPER_PYTHON` | Python отдельного окружения faster-whisper |
@@ -172,7 +189,7 @@ $env:AUDIOMASK_MAX_DURATION_SECONDS = "300"
 
 Режим по умолчанию выключен. Для ручной проверки задайте обе переменные
 в PowerShell перед запуском backend и оставьте оба сервера на loopback.
-Используйте уже настроенное окружение API. Например, из корня репозитория:
+Используйте уже настроенное окружение API с отдельной тестовой SQLite и выделенным временным каталогом. Например, из корня репозитория:
 
 ```powershell
 $env:AUDIOMASK_ENV = 'development'
@@ -321,3 +338,4 @@ HTTPX 0.28.1 совместим с проверенной конфигураци
 
 Предварительные команды и варианты зависимостей описаны в
 [плане локальной установки](docs/local-asr-install-plan.md).
+

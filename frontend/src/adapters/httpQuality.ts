@@ -1,3 +1,4 @@
+import type { AudioAuthorization } from './httpLegal';
 import { historyHeaders, reportHistoryFailure } from './httpAccount';
 import type { MetricName, QualityResult } from '../types/audio';
 
@@ -59,32 +60,38 @@ async function request(path: string, init: RequestInit) {
   return object(body);
 }
 
-export const httpQuality: QualityEvaluationAdapter = {
-  async status(signal) {
-    const body = await request('status', { signal });
-    const metrics = object(body.metrics);
-    const read = (metric: MetricName): QualityAvailability[MetricName] => {
-      const item = object(metrics[metric]);
-      return item.status === 'available' ? { status: 'available' } : {
-        status: item.status === 'unavailable' ? 'unavailable' : 'error',
-        message: typeof item.message === 'string' ? item.message : 'Не удалось проверить доступность метрики.',
+export function createHttpQuality(authorize?: AudioAuthorization): QualityEvaluationAdapter {
+  return {
+    async status(signal) {
+      const body = await request('status', { signal });
+      const metrics = object(body.metrics);
+      const read = (metric: MetricName): QualityAvailability[MetricName] => {
+        const item = object(metrics[metric]);
+        return item.status === 'available' ? { status: 'available' } : {
+          status: item.status === 'unavailable' ? 'unavailable' : 'error',
+          message: typeof item.message === 'string' ? item.message : 'Не удалось проверить доступность метрики.',
+        };
       };
-    };
-    return { PESQ: read('PESQ'), ViSQOL: read('ViSQOL'), ViSQOL_LATTICE: read('ViSQOL_LATTICE') };
-  },
-  async evaluate(recordings, pairs, signal, experimentId) {
-    const form = new FormData();
-    for (const pair of pairs) form.append('pairs', pair);
-    for (const name of new Set(pairs.flatMap((pair) => pairRecordings[pair]))) {
-      form.append(name, recordings[name], `${name}.wav`);
-    }
-    const body = await request('evaluate', { method: 'POST', body: form, signal, headers: historyHeaders(experimentId) });
-    const comparisons = object(body.comparisons);
-    const read = (name: QualityComparison): QualityResult => {
-      const pair = object(comparisons[name]);
-      return { PESQ: score(pair.PESQ, 'PESQ'), ViSQOL: score(pair.ViSQOL, 'ViSQOL'),
-        ViSQOL_LATTICE: score(pair.ViSQOL_LATTICE, 'ViSQOL_LATTICE') };
-    };
-    return Object.fromEntries(pairs.map((pair) => [pair, read(pair)]));
-  },
-};
+      return { PESQ: read('PESQ'), ViSQOL: read('ViSQOL'), ViSQOL_LATTICE: read('ViSQOL_LATTICE') };
+    },
+    async evaluate(recordings, pairs, signal, experimentId) {
+      const confirmation = authorize ? await authorize('quality', signal) : {};
+      signal.throwIfAborted();
+      const form = new FormData();
+      for (const pair of pairs) form.append('pairs', pair);
+      for (const name of new Set(pairs.flatMap((pair) => pairRecordings[pair]))) {
+        form.append(name, recordings[name], `${name}.wav`);
+      }
+      const body = await request('evaluate', { method: 'POST', body: form, signal, headers: { ...historyHeaders(experimentId), ...confirmation } });
+      const comparisons = object(body.comparisons);
+      const read = (name: QualityComparison): QualityResult => {
+        const pair = object(comparisons[name]);
+        return { PESQ: score(pair.PESQ, 'PESQ'), ViSQOL: score(pair.ViSQOL, 'ViSQOL'),
+          ViSQOL_LATTICE: score(pair.ViSQOL_LATTICE, 'ViSQOL_LATTICE') };
+      };
+      return Object.fromEntries(pairs.map((pair) => [pair, read(pair)]));
+    },
+  };
+}
+
+export const httpQuality = createHttpQuality();

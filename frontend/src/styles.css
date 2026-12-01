@@ -1,4 +1,4 @@
-﻿@layer reset, tokens, layout, components, responsive;
+@layer reset, tokens, layout, components, responsive;
 
 @layer components {
   .nav-account-name { color: var(--muted); overflow-wrap: anywhere; }
@@ -322,4 +322,32 @@
     .site-footer a { font-size: 12px; }
   }
   @media (prefers-reduced-motion: reduce) { *, *::before, *::after { scroll-behavior: auto !important; animation: none !important; transition: none !important; } }
+}
+
+.legal-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .5rem 1rem;
+  margin-block: .5rem;
+}
+
+.site-footer { flex-wrap: wrap; }
+.site-footer .legal-links { flex-basis: 100%; }
+.site-footer .legal-links a { margin-left: 0; }
+.legal-page { max-width: 76ch; }
+.legal-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+.legal-choices {
+  min-inline-size: 0;
+  margin-block: 1rem;
+  padding: .75rem;
+}
+.legal-choices label {
+  display: flex;
+  align-items: baseline;
+  gap: .5rem;
+  margin-block: .5rem;
+}
+.legal-choices input[type="checkbox"] {
+  inline-size: auto;
+  flex: none;
 }

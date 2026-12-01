@@ -1,4 +1,4 @@
-import { render, screen, within } from '@testing-library/react';
+import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { it, expect, vi } from 'vitest';
 import { App } from '../App';
@@ -22,6 +22,7 @@ it('protects account sections and updates navigation on login and logout', async
   const fetcher = vi.fn<typeof fetch>(async (url) => {
     if (url === '/api/account/session') return Response.json(null);
     if (url === '/api/account/login') return Response.json(researcher);
+    if (url === '/api/account/legal/account') return Response.json({ missing: [] });
     if (url === '/api/account/logout') return new Response(null, { status: 204 });
     return Response.json({ experiments: [], notes: [] });
   });
@@ -46,7 +47,7 @@ it('filters pairs, compares selected experiments and shows attached notes', asyn
     notes: [note],
   };
   vi.stubGlobal('fetch', vi.fn<typeof fetch>(async (url) => Response.json(
-    url === '/api/account/session' ? researcher : data,
+    url === '/api/account/session' ? researcher : url === '/api/account/legal/account' ? { missing: [] } : data,
   )));
   const user = userEvent.setup();
   render(<App />);
@@ -69,4 +70,82 @@ it('exports distinct comparisons and escapes Markdown note cells', () => {
   expect(exportResults(rows, 'csv')).toContain('Маскированная — демаскированная');
   expect(exportResults(rows, 'md')).toContain('&lt;имя&gt;');
 });
+
+
+it('shows consent evidence, updates transcript preference and requires explicit deletion confirmation', async () => {
+  window.history.replaceState({}, '', '/account');
+  let enabled = false;
+  const fetcher = vi.fn<typeof fetch>(async (url, init) => {
+    if (url === '/api/account/session') return Response.json(researcher);
+    if (url === '/api/account/legal/account') return Response.json({ missing: [] });
+    if (url === '/api/account/privacy') return Response.json({
+      missing: [], save_transcripts: enabled, consents: [
+        { event_id: 'accepted', document_id: 'consent', version: 2, action: 'consented', created_at: sample.created_at },
+      ],
+    });
+    if (url === '/api/account/privacy/transcripts' && init?.method === 'PATCH') {
+      enabled = Boolean(JSON.parse(String(init.body)).enabled);
+      return new Response(null, { status: 204 });
+    }
+    if (url === '/api/account/profile' && init?.method === 'DELETE') {
+      return new Response(null, { status: 204 });
+    }
+    return Response.json({ experiments: [], notes: [] });
+  });
+  vi.stubGlobal('fetch', fetcher);
+  const user = userEvent.setup();
+  render(<App />);
+  await user.click(await screen.findByRole('button', { name: 'Конфиденциальность и безопасность' }));
+  expect(await screen.findByText(/редакция 2.*Дано согласие/)).toBeVisible();
+  expect(screen.getByRole('link', { name: 'Скачать мои данные' })).toHaveAttribute('href', '/api/account/export');
+  const preference = screen.getByRole('checkbox', { name: 'Сохранять тексты в истории' });
+  expect(preference).not.toBeChecked();
+  await user.click(preference);
+  expect(await screen.findByText('Настройка сохранена.')).toBeVisible();
+  expect(preference).toBeChecked();
+  await user.type(screen.getByLabelText('Пароль для удаления аккаунта'), 'synthetic-password');
+  const deleteButton = screen.getByRole('button', { name: 'Удалить аккаунт' });
+  await user.click(deleteButton);
+  expect(fetcher.mock.calls.some(([path]) => path === '/api/account/profile')).toBe(false);
+  await user.click(screen.getByRole('checkbox', { name: /Подтверждаю удаление аккаунта/ }));
+  await user.click(deleteButton);
+  expect(await screen.findByRole('heading', { name: 'Вход в аккаунт' })).toBeVisible();
+  const deletion = fetcher.mock.calls.find(([path]) => path === '/api/account/profile');
+  expect(JSON.parse(String(deletion?.[1]?.body))).toEqual({ current_password: 'synthetic-password', confirmed: true });
+});
+
+
+it('requests the next history page and returns to the first without exposing other pages', async () => {
+  window.history.replaceState({}, '', '/account');
+  const fetcher = vi.fn<typeof fetch>(async (url) => {
+    if (url === '/api/account/session') return Response.json(researcher);
+    if (url === '/api/account/legal/account') return Response.json({ missing: [] });
+    if (String(url).startsWith('/api/account/dashboard?offset=20')) {
+      return Response.json({ experiments: [{ ...sample, id: 'later', filename: 'Следующая страница.wav' }], notes: [] });
+    }
+    return Response.json({ experiments: [sample], notes: [], next_offset: 20 });
+  });
+  vi.stubGlobal('fetch', fetcher);
+  const user = userEvent.setup();
+  render(<App />);
+  await user.click(await screen.findByRole('button', { name: 'История обработок' }));
+  expect(await screen.findByText(sample.filename)).toBeVisible();
+  expect(screen.queryByText('Следующая страница.wav')).not.toBeInTheDocument();
+  await user.click(screen.getByRole('button', { name: 'Далее' }));
+  expect(await screen.findByText('Следующая страница.wav')).toBeVisible();
+  expect(screen.queryByText(sample.filename)).not.toBeInTheDocument();
+  await user.click(screen.getByRole('button', { name: 'Назад' }));
+  expect(await screen.findByText(sample.filename)).toBeVisible();
+  expect(fetcher.mock.calls.some(([path]) => path === '/api/account/dashboard?offset=20')).toBe(true);
+  await user.click(screen.getByRole('button', { name: 'Таблица результатов' }));
+  await user.click(await screen.findByRole('checkbox', { name: /Запись.wav/ }));
+  await waitFor(() => expect(screen.getByRole('button', { name: 'Далее' })).toBeEnabled());
+  await user.click(screen.getByRole('button', { name: 'Далее' }));
+  await user.click(await screen.findByRole('checkbox', { name: /Следующая страница.wav/ }));
+  await user.click(screen.getByRole('button', { name: 'Сравнить выбранные' }));
+  const table = screen.getByRole('table');
+  expect(within(table).getByRole('checkbox', { name: /Запись.wav/ })).toBeChecked();
+  expect(within(table).getByRole('checkbox', { name: /Следующая страница.wav/ })).toBeChecked();
+});
+
 

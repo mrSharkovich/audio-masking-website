@@ -47,7 +47,7 @@ $env:AUDIOMASK_QUALITY_TIMEOUT_SECONDS = '30'
 - `GET /api/quality/status` возвращает объект `metrics` с ключами `PESQ`,
   `ViSQOL` и `ViSQOL_LATTICE`. Каждая проверка даёт `available`,
   `unavailable` или `error`.
-- `POST /api/quality/evaluate` принимает multipart с повторяемым текстовым
+- `POST /api/quality/evaluate` требует [одноразового подтверждения аудио](account.md#api) и принимает multipart с повторяемым текстовым
   полем `pairs`. Передавайте от одного до трёх разных ключей из таблицы и
   по одному файлу на каждую запись, входящую в выбранные пары.
   Ответ `comparisons` содержит только запрошенные пары. В каждой есть

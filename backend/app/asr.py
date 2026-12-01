@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from pathlib import Path
 from typing import Literal, Protocol
 
@@ -38,7 +39,7 @@ class ProcessAdapter:
         self.runtime, self.settings = runtime, settings
         self.worker = worker or Path(__file__).resolve().parent.parent / "workers" / self.worker_name
 
-    def transcribe(self, audio: Path, language: Language) -> str:
+    def transcribe(self, audio: Path, language: Language, *, checkpoint: Callable[[], None] | None = None) -> str:
         if language != self.language:
             raise AsrUnavailable()
         python, weights = self.runtime.python, self.runtime.weights
@@ -53,7 +54,7 @@ class ProcessAdapter:
                                   {"audio": str(audio.resolve()), "weights": str(weights.resolve()), "language": language},
                                   timeout=self.settings.worker_timeout_seconds,
                                   output_limit=self.settings.max_worker_output_bytes,
-                                  cpu_threads=self.settings.cpu_threads, ffmpeg=ffmpeg)
+                                  cpu_threads=self.settings.cpu_threads, ffmpeg=ffmpeg, checkpoint=checkpoint)
         except WorkerFfmpegUnavailable as exc:
             raise AsrFfmpegUnavailable() from exc
         except WorkerUnavailable as exc:
@@ -73,3 +74,4 @@ class WhisperAdapter(ProcessAdapter):
 class GigaAMAdapter(ProcessAdapter):
     language = "ru"
     worker_name = "gigaam_worker.py"
+

@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import patch
 import wave
 
-from fastapi.testclient import TestClient
+from legal_fixtures import ConfirmedAudioClient, scope_headers
 
 from app.asr import AsrUnavailable
 from app.config import Settings
@@ -45,9 +45,11 @@ class ApiTests(unittest.TestCase):
         self.temp = TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
-        self.settings = Settings(temp_directory=self.root)
+        self.uploads = self.root / "uploads"
+        self.uploads.mkdir()
+        self.settings = Settings(temp_directory=self.uploads, account_database=self.root / "accounts.sqlite3")
         self.ru, self.en = RecordingAdapter(), RecordingAdapter()
-        self.client = TestClient(create_app(self.settings, {"gigaam-multi": self.ru, "whisper": self.en}))
+        self.client = ConfirmedAudioClient(create_app(self.settings, {"gigaam-multi": self.ru, "whisper": self.en}))
         self.addCleanup(self.client.close)
 
     def post(self, payload=None, language="ru", name="input.wav", client=None):
@@ -55,7 +57,7 @@ class ApiTests(unittest.TestCase):
                                             files={"file": (name, wav() if payload is None else payload, "audio/wav")})
 
     def assertClean(self):
-        self.assertEqual(list(self.root.iterdir()), [])
+        self.assertEqual(list(self.uploads.iterdir()), [])
 
     def test_health_is_liveness_not_model_readiness(self):
         self.assertEqual(self.client.get("/api/health").json(), {"status": "ok"})
@@ -133,19 +135,19 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(self.post(b"not wav", name="valid.wav").status_code, 415)
 
     def test_file_limit_and_exact_boundary(self):
-        with TestClient(create_app(replace(self.settings, max_file_bytes=len(wav())), {"gigaam-multi": self.ru})) as client:
+        with ConfirmedAudioClient(create_app(replace(self.settings, max_file_bytes=len(wav())), {"gigaam-multi": self.ru})) as client:
             self.assertEqual(self.post(client=client).status_code, 200)
             self.assertEqual(self.post(wav() + b"x", client=client).status_code, 413)
         self.assertClean()
 
     def test_duration_limit(self):
-        with TestClient(create_app(replace(self.settings, max_duration_seconds=1))) as client:
+        with ConfirmedAudioClient(create_app(replace(self.settings, max_duration_seconds=1))) as client:
             self.assertEqual(self.post(wav(frames=16001), client=client).status_code, 415)
         self.assertClean()
 
     def test_total_body_limit_with_and_without_content_length(self):
         app = create_app(replace(self.settings, max_file_bytes=64))
-        with TestClient(app) as client:
+        with ConfirmedAudioClient(app) as client:
             self.assertEqual(client.post("/api/asr/transcribe", content=b"x" * 66000).status_code, 413)
 
         async def chunked_request():
@@ -156,13 +158,13 @@ class ApiTests(unittest.TestCase):
                 return next(messages)
             async def send(message):
                 sent.append(message)
-            await app({"type": "http", "path": "/api/asr/transcribe", "method": "POST", "headers": []}, receive, send)
+            await app({"type": "http", "path": "/api/asr/transcribe", "method": "POST", "headers": [(name.lower(), value) for name, value in scope_headers(app, "/api/asr/transcribe")]}, receive, send)
             self.assertEqual(sent[0]["status"], 413)
         asyncio.run(chunked_request())
         self.assertClean()
 
     def test_default_adapters_are_unavailable(self):
-        with TestClient(create_app(self.settings)) as client:
+        with ConfirmedAudioClient(create_app(self.settings)) as client:
             for language in ["ru", "en"]:
                 response = self.post(language=language, client=client)
                 self.assertEqual(response.status_code, 503)
@@ -173,7 +175,7 @@ class ApiTests(unittest.TestCase):
     def test_adapter_errors_do_not_leak_paths_and_always_cleanup(self):
         for exception, status in [(AsrUnavailable("private path"), 503), (RuntimeError("secret/private/path"), 502)]:
             adapter = RecordingAdapter(failure=exception)
-            with TestClient(create_app(self.settings, {"gigaam-multi": adapter})) as client:
+            with ConfirmedAudioClient(create_app(self.settings, {"gigaam-multi": adapter})) as client:
                 response = self.post(client=client)
                 self.assertEqual(response.status_code, status)
                 self.assertNotIn("private", response.text)
@@ -182,7 +184,7 @@ class ApiTests(unittest.TestCase):
 
     def test_empty_transcript_is_not_fabricated_and_invalid_response_is_rejected(self):
         for text, status in [("", 200), (None, 502)]:
-            with TestClient(create_app(self.settings, {"gigaam-multi": RecordingAdapter(text=text)})) as client:
+            with ConfirmedAudioClient(create_app(self.settings, {"gigaam-multi": RecordingAdapter(text=text)})) as client:
                 response = self.post(client=client)
                 self.assertEqual(response.status_code, status)
                 if status == 200:
@@ -192,10 +194,11 @@ class ApiTests(unittest.TestCase):
     def test_runtime_configuration_is_local_and_does_not_enable_inference(self):
         with patch.dict(os.environ, {"AUDIOMASK_GIGAAM_PYTHON": "vm-gigaam/python.exe",
                                      "AUDIOMASK_WHISPER_WEIGHTS": "vm-whisper/weights"}):
-            settings = Settings.from_env()
+            settings = replace(Settings.from_env(), account_database=self.settings.account_database,
+                               temp_directory=self.uploads)
         self.assertEqual(settings.gigaam.python, Path("vm-gigaam/python.exe"))
         self.assertEqual(settings.whisper.weights, Path("vm-whisper/weights"))
-        with TestClient(create_app(settings)) as client:
+        with ConfirmedAudioClient(create_app(settings)) as client:
             self.assertEqual(self.post(client=client).status_code, 503)
 
 

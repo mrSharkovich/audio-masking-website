@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import patch
 import wave
 
-from fastapi.testclient import TestClient
+from legal_fixtures import ConfirmedAudioClient, scope_headers
 from httpx import Request
 
 from app.config import Settings
@@ -28,11 +28,14 @@ class MaskingTests(unittest.TestCase):
         temporary = TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
-        self.settings = Settings(temp_directory=self.root, masking_stub=True)
+        self.uploads = self.root / "uploads"
+        self.uploads.mkdir()
+        self.settings = Settings(temp_directory=self.uploads, account_database=self.root / "accounts.sqlite3",
+                                 masking_stub=True)
         self.client = self.client_for(create_app(self.settings))
 
     def client_for(self, app, address="127.0.0.1"):
-        client = TestClient(app, client=(address, 12345))
+        client = ConfirmedAudioClient(app, client=(address, 12345))
         self.addCleanup(client.close)
         return client
 
@@ -40,17 +43,20 @@ class MaskingTests(unittest.TestCase):
         return (client or self.client).post(PROCESS, data=params, files={"file": ("sample.wav", audio)})
 
     def assert_clean(self):
-        self.assertEqual(list(self.root.iterdir()), [])
+        self.assertEqual(list(self.uploads.iterdir()), [])
 
     def test_explicit_local_development_gate(self):
+        with patch.dict(os.environ, {"AUDIOMASK_ENV": "production", "AUDIOMASK_MASKING_STUB": "1"}, clear=True):
+            with self.assertRaises(ValueError):
+                Settings.from_env()
         for env, enabled in [
             ({}, False), ({"AUDIOMASK_MASKING_STUB": "1"}, False),
-            ({"AUDIOMASK_ENV": "production", "AUDIOMASK_MASKING_STUB": "1"}, False),
             ({"AUDIOMASK_ENV": "development"}, False),
             ({"AUDIOMASK_ENV": "development", "AUDIOMASK_MASKING_STUB": "1"}, True),
         ]:
             with self.subTest(env=env), patch.dict(os.environ, env, clear=True):
-                settings = replace(Settings.from_env(), temp_directory=self.root)
+                settings = replace(Settings.from_env(), temp_directory=self.uploads,
+                                   account_database=self.settings.account_database)
                 self.assertEqual(settings.masking_stub, enabled)
                 client = self.client_for(create_app(settings))
                 self.assertEqual(client.get(STATUS).json()["test_mode"], enabled)
@@ -192,10 +198,12 @@ class MaskingTests(unittest.TestCase):
 
             app = create_app(replace(self.settings, masking_timeout_seconds=2))
             await app({"type": "http", "path": PROCESS, "method": "POST", "query_string": b"",
-                       "headers": [(name.lower(), value) for name, value in request.headers.raw],
+                       "headers": [(name.lower(), value) for name, value in [*request.headers.raw, *scope_headers(app, PROCESS)]
+                                   if name.lower() != b"host"],
                        "client": ("127.0.0.1", 12345)}, receive, send)
             self.assertEqual(sent[0]["status"], 499)
 
         with patch.object(CopyMaskingStub, "process", wait_for_disconnect):
             asyncio.run(disconnect())
         self.assert_clean()
+

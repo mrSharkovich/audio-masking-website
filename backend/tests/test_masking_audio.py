@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import patch
 import wave
 
-from fastapi.testclient import TestClient
+from legal_fixtures import ConfirmedAudioClient, scope_headers
 from httpx import Request
 
 from app.config import Settings
@@ -30,11 +30,11 @@ class MaskingAudioTests(unittest.TestCase):
         self.uploads.mkdir()
         self.ffmpeg = self.root / "ffmpeg fixture.exe"
         self.ffmpeg.touch()
-        self.settings = Settings(temp_directory=self.uploads, masking_stub=True, ffmpeg_path=self.ffmpeg)
+        self.settings = Settings(temp_directory=self.uploads, account_database=self.root / "accounts.sqlite3", masking_stub=True, ffmpeg_path=self.ffmpeg)
         self.client = self.create_client(self.settings)
 
     def create_client(self, settings):
-        client = TestClient(create_app(settings), client=("127.0.0.1", 12345))
+        client = ConfirmedAudioClient(create_app(settings), client=("127.0.0.1", 12345))
         self.addCleanup(client.close)
         return client
 
@@ -179,7 +179,7 @@ class MaskingAudioTests(unittest.TestCase):
 
     def test_asr_decodes_supported_compressed_uploads_before_model_inference(self):
         ru, en = RecordingAdapter(), RecordingAdapter()
-        with TestClient(create_app(self.settings, {"gigaam-multi": ru, "whisper": en})) as client:
+        with ConfirmedAudioClient(create_app(self.settings, {"gigaam-multi": ru, "whisper": en})) as client:
             for name, signature in (("source.mp3", b"ID3"), ("source.m4a", b"\x00\x00\x00\x18ftypM4A "),
                                     ("source.flac", b"fLaC"), ("source.ogg", b"OggS")):
                 for language, adapter in (("ru", ru), ("en", en)):
@@ -195,7 +195,7 @@ class MaskingAudioTests(unittest.TestCase):
 
     def test_asr_rejects_decoder_failure_and_timeout_before_inference(self):
         adapter = RecordingAdapter()
-        with TestClient(create_app(self.settings, {"whisper": adapter})) as client:
+        with ConfirmedAudioClient(create_app(self.settings, {"whisper": adapter})) as client:
             for decoder_result, status, code in (((1, b"private path"), 415, "invalid_audio"),
                                                  (WorkerTimeout(), 504, "asr_timeout")):
                 with self.subTest(status=status), patch("app.masking_audio.run_worker_process") as decoder:
@@ -243,7 +243,8 @@ class MaskingAudioTests(unittest.TestCase):
             sent.append(message)
 
         scope = {"type": "http", "path": path, "method": "POST", "query_string": b"",
-                 "headers": [(name.lower(), value) for name, value in request.headers.raw]}
+                 "headers": [(name.lower(), value) for name, value in [*request.headers.raw, *scope_headers(app, path)]
+                                   if name.lower() != b"host"]}
         with patch("app.masking_audio.run_worker_process", side_effect=decode):
             asyncio.run(asyncio.wait_for(app(scope, receive, send), timeout=5))
         self.assertEqual(sent[0]["status"], 499)

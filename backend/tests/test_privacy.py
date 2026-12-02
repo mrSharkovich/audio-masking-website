@@ -17,7 +17,7 @@ from app.legal import AUDIO_PATHS, cleanup
 from app.main import create_app
 from app.masking import MaskingCancelled
 from app.privacy_cleanup import remove_stale_workspaces
-from legal_fixtures import LEGAL, REQUEST, audio_headers, choices
+from legal_fixtures import LEGAL, REQUEST, audio_choice, audio_headers, choices
 from test_api import RecordingAdapter, wav
 
 
@@ -118,6 +118,79 @@ class PrivacyTests(unittest.TestCase):
                 release.set()
             self.assertEqual(result.result(timeout=5).json()["text"], "visible but not saved")
         self.assertEqual(self.client.get(API + "export").json()["experiments"], [])
+
+    def test_transcript_deletion_blocks_pending_save_without_hiding_result(self):
+        self.register(self.client)
+        second = self.new_client()
+        self.assertEqual(second.post(API + "login", json=USER).status_code, 200)
+        path = API + "privacy/transcripts"
+        self.assertEqual(second.patch(path, json={"enabled": True}).status_code, 204)
+        self.assertEqual(self.transcribe(self.client).status_code, 200)
+        started, release = Event(), Event()
+
+        def recognize(*_):
+            started.set()
+            if not release.wait(10):
+                raise RuntimeError("Test did not release ASR")
+            return "visible after deletion"
+
+        headers = audio_headers(self.client, ASR)
+        with patch.object(self.adapter, "transcribe", side_effect=recognize), ThreadPoolExecutor() as pool:
+            result = pool.submit(self.transcribe, self.client, headers)
+            try:
+                self.assertTrue(started.wait(5))
+                self.assertEqual(second.delete(path).status_code, 204)
+                self.assertTrue(second.get(API + "privacy").json()["save_transcripts"])
+            finally:
+                release.set()
+            response = result.result(timeout=5)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json()["text"], "visible after deletion")
+        experiment, = second.get(API + "export").json()["experiments"]
+        self.assertEqual(experiment["transcripts"], [])
+        self.assertEqual(self.transcribe(self.client).status_code, 200)
+        history = second.get(API + "export").json()["experiments"]
+        self.assertEqual(sum(len(item["transcripts"]) for item in history), 1)
+
+    def test_revocation_invalidates_approval_in_other_tabs_and_sessions(self):
+        for signed_in in (False, True):
+            with self.subTest(signed_in=signed_in):
+                first, second = self.new_client(), self.new_client()
+                if signed_in:
+                    self.register(first)
+                    self.assertEqual(second.post(API + "login", json=USER).status_code, 200)
+                approval = audio_choice(first, "approval").json()["token"]
+                if not signed_in:
+                    second.cookies.update(first.cookies)
+                issued = audio_choice(first, "asr", approval)
+                self.assertEqual(issued.status_code, 201)
+                self.assertEqual(second.delete(LEGAL + "audio").status_code, 204)
+                for client in (first, second):
+                    self.assertEqual(audio_choice(client, "asr", approval).status_code, 409)
+                self.assertEqual(audio_choice(first, "asr").status_code, 409)
+                self.assertEqual(self.transcribe(first, {
+                    **REQUEST, "X-AudioMask-Audio-Confirmation": issued.json()["token"],
+                }).status_code, 403)
+                self.assertEqual(self.transcribe(first).status_code, 200)
+
+    def test_selected_experiments_reflect_updates_and_exclude_deleted_or_foreign_rows(self):
+        self.register(self.client)
+        other = self.new_client()
+        self.register(other, email="other@example.test")
+        for client in (self.client, other):
+            self.assertEqual(client.patch(API + "privacy/transcripts", json={"enabled": True}).status_code, 204)
+            self.assertEqual(self.transcribe(client).status_code, 200)
+        own, = self.client.get(API + "dashboard").json()["experiments"]
+        foreign, = other.get(API + "dashboard").json()["experiments"]
+        path = API + "experiments/selection"
+        params = [("ids", own["id"]), ("ids", foreign["id"])]
+        selected, = self.client.get(path, params=params).json()["experiments"]
+        self.assertEqual(selected, own)
+        self.assertEqual(self.client.delete(API + "privacy/transcripts").status_code, 204)
+        selected, = self.client.get(path, params=params).json()["experiments"]
+        self.assertEqual(selected["transcripts"], [])
+        self.assertEqual(self.client.delete(API + "experiments/" + own["id"]).status_code, 204)
+        self.assertEqual(self.client.get(path, params=params).json()["experiments"], [])
 
     def test_masking_revoked_in_another_session_stops_at_checkpoint(self):
         self.register(self.client)
@@ -275,7 +348,7 @@ class PrivacyMigrationTests(unittest.TestCase):
             store = AccountStore(path)
             for _ in range(2):
                 with store.connect() as db:
-                    self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 4)
+                    self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 5)
                     self.assertTrue(store.saves_transcripts(db, 1))
                     self.assertEqual(db.execute("SELECT event_id FROM consent_events").fetchone()[0], "e")
                     self.assertFalse(db.execute("PRAGMA foreign_key_check").fetchall())

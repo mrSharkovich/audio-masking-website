@@ -14,11 +14,18 @@ def choices(client, **documents):
             for field, key in documents.items()}
 
 
+def audio_choice(client, operation, approval=None):
+    return client.request("POST", LEGAL + "audio", headers=REQUEST, json={
+        **choices(client, consent="audio-consent", materials="audio-policy"), "operation": operation,
+        "approval": approval,
+    })
+
+
 def audio_headers(client, path):
     operation = next(key for key, value in AUDIO_PATHS.items() if value == path)
-    response = client.request("POST", LEGAL + "audio", headers=REQUEST, json={
-        **choices(client, consent="audio-consent", materials="audio-policy"), "operation": operation,
-    })
+    approval = audio_choice(client, "approval")
+    assert approval.status_code == 201, approval.text
+    response = audio_choice(client, operation, approval.json()["token"])
     assert response.status_code == 201, response.text
     return {**REQUEST, "X-AudioMask-Audio-Confirmation": response.json()["token"]}
 

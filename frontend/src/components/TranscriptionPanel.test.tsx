@@ -383,10 +383,10 @@ it('uses default HTTP adapter in App and never shows fake text after a server er
   await confirmAudio(userEvent.setup());
   fireEvent.click(screen.getByRole('button', { name: 'Запустить транскрибацию' }));
   expect(await screen.findByText('Локальная ASR-модель пока не подключена или недоступна.')).toBeInTheDocument();
-  expect(fetcher).toHaveBeenCalledTimes(5);
-  expect(fetcher).toHaveBeenNthCalledWith(5, '/api/asr/transcribe', expect.objectContaining({
-    method: 'POST', body: expect.any(FormData),
-  }));
+  const transcriptionCalls = fetcher.mock.calls.filter(([url]) => url === '/api/asr/transcribe');
+  expect(transcriptionCalls).toEqual([
+    ['/api/asr/transcribe', expect.objectContaining({ method: 'POST', body: expect.any(FormData) })],
+  ]);
   expect(screen.queryByText('FAKE TEXT')).not.toBeInTheDocument();
   expect(screen.queryByText('private/path')).not.toBeInTheDocument();
   expect(screen.queryByRole('button', { name: 'Копировать текст оригинала' })).not.toBeInTheDocument();

@@ -58,7 +58,8 @@ class AccountChoices(BaseModel):
 class AudioChoices(BaseModel):
     consent: Choice
     materials: Choice
-    operation: Literal["masking", "quality", "asr"]
+    operation: Literal["approval", "masking", "quality", "asr"]
+    approval: str | None = None
 
 
 def publish(db):
@@ -170,7 +171,21 @@ class LegalConfirmations:
             user, binding = self.identity(db, request)
             if user is not None and missing_account_documents(db, user):
                 raise HTTPException(409, "Примите актуальные документы в личном кабинете.")
-            if user is None:
+            if data.operation != "approval":
+                approval = db.execute("""
+                    SELECT a.consent_event, a.materials_event FROM audio_confirmations a
+                    JOIN consent_events c ON c.event_id = a.consent_event
+                    JOIN consent_events m ON m.event_id = a.materials_event
+                    WHERE a.token_hash = ? AND a.binding_hash = ? AND a.user_id IS ?
+                      AND a.path = 'approval' AND a.expires > ?
+                      AND c.version = ? AND c.sha256 = ? AND m.version = ? AND m.sha256 = ?
+                    """, (context(data.approval or ""), binding, user, int(time()),
+                          data.consent.version, data.consent.sha256,
+                          data.materials.version, data.materials.sha256)).fetchone()
+                if not approval:
+                    raise HTTPException(409, "Подтвердите обработку аудио и право на материалы заново.")
+                consent, materials = approval
+            if user is None and data.operation == "approval":
                 guest = request.cookies.get(GUEST_COOKIE, "")
                 if binding is None or not db.execute(
                     "SELECT 1 FROM consent_events WHERE guest_id = ? LIMIT 1", (binding,)
@@ -179,10 +194,11 @@ class LegalConfirmations:
                     binding = digest(guest)
                 response.set_cookie(GUEST_COOKIE, guest, max_age=AUDIO_TTL, httponly=True,
                                     secure=self.accounts.secure_cookie, samesite="strict", path="/api")
-            guest_id = binding if user is None else None
-            consent, materials = (event(db, spec, user, guest_id) for spec in AUDIO_ACTIONS)
+            if data.operation == "approval":
+                guest_id = binding if user is None else None
+                consent, materials = (event(db, spec, user, guest_id) for spec in AUDIO_ACTIONS)
             db.execute("INSERT INTO audio_confirmations VALUES (?,?,?,?,?,?,?,0)",
-                       (digest(token), consent, materials, binding, user, AUDIO_PATHS[data.operation],
+                       (digest(token), consent, materials, binding, user, AUDIO_PATHS.get(data.operation, "approval"),
                         int(time()) + AUDIO_TTL))
         return {"token": token}
 
@@ -209,6 +225,8 @@ class LegalConfirmations:
                       consent["version"], consent["sha256"], materials["version"], materials["sha256"])).rowcount
             if changed:
                 request.state.audio_token = token
+                if user is not None and request.url.path == AUDIO_PATHS["asr"]:
+                    request.state.transcript_generation = self.accounts.store.transcript_generation(db, user)
             return bool(changed), user
 
     def valid(self, db, request):
@@ -242,7 +260,7 @@ class LegalConfirmations:
         where = "user_id = ?" if user is not None else "user_id IS NULL AND binding_hash = ?"
         subject = user if user is not None else binding
         for row in db.execute(f"""
-            SELECT c.* FROM consent_events c JOIN audio_confirmations a ON a.consent_event = c.event_id
+            SELECT DISTINCT c.* FROM consent_events c JOIN audio_confirmations a ON a.consent_event = c.event_id
             WHERE a.{where} AND a.expires > ?
             """, (subject, int(time()))).fetchall():
             db.execute("INSERT INTO consent_events VALUES (?,?,?,?,?,?,?,?,?)",

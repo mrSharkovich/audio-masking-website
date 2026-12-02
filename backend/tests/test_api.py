@@ -163,6 +163,31 @@ class ApiTests(unittest.TestCase):
         asyncio.run(chunked_request())
         self.assertClean()
 
+    def test_asr_partial_body_times_out_before_inference(self):
+        path = "/api/asr/transcribe"
+        app = create_app(self.settings, {"gigaam-multi": self.ru})
+        headers = scope_headers(app, path)
+        sent = []
+
+        async def receive():
+            if not partial_sent.is_set():
+                partial_sent.set()
+                return {"type": "http.request", "body": b"partial", "more_body": True}
+            await asyncio.sleep(1)
+            self.fail("Upload deadline did not interrupt receive")
+
+        async def send(message):
+            sent.append(message)
+
+        partial_sent = asyncio.Event()
+        with patch("app.main.ASR_UPLOAD_TIMEOUT_SECONDS", 0.02):
+            asyncio.run(app({"type": "http", "path": path, "method": "POST", "headers": headers}, receive, send))
+        self.assertTrue(partial_sent.is_set())
+        self.assertEqual(sent[0]["status"], 408)
+        self.assertIn(b'"upload_timeout"', sent[1]["body"])
+        self.assertEqual(self.ru.calls, [])
+        self.assertClean()
+
     def test_default_adapters_are_unavailable(self):
         with ConfirmedAudioClient(create_app(self.settings)) as client:
             for language in ["ru", "en"]:

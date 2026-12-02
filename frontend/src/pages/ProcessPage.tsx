@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { accountRequest } from '../adapters/httpAccount';
-import { AudioConfirmationError, issueAudioConfirmation, type AudioAuthorization, type LegalDocument } from '../adapters/httpLegal';
+import { approveAudio, AudioConfirmationError, issueAudioConfirmation, type AudioAuthorization, type LegalDocument } from '../adapters/httpLegal';
 import { LegalLinks, LegalLoadStatus, useLegalDocuments } from '../components/LegalDocuments';
 import { createHttpMaskingAdapter } from '../adapters/httpMasking';
 import { createHttpTranscriptionAdapter } from '../adapters/httpTranscription';
@@ -22,7 +22,8 @@ export function ProcessPage({ adapters, audioLanguage, onAudioLanguageChange }: 
   const [revoking, setRevoking] = useState(false);
   const [withdrawal, setWithdrawal] = useState<{ ok: boolean; message: string }>();
   const [deadline, setDeadline] = useState(0);
-  const approved = useRef<{ documents: LegalDocument[]; deadline: number } | null>(null);
+  const [approvalError, setApprovalError] = useState('');
+  const approved = useRef<{ documents: LegalDocument[]; deadline: number; token: Promise<string> } | null>(null);
   const pending = useRef<Promise<unknown>>(Promise.resolve());
 
   const [httpAdapters] = useState(() => {
@@ -33,7 +34,15 @@ export function ProcessPage({ adapters, audioLanguage, onAudioLanguageChange }: 
         if (!current || approved.current !== current || current.deadline <= Date.now()) {
           throw new AudioConfirmationError('Подтвердите обработку аудио и право на материалы перед отправкой.');
         }
-        const headers = await issueAudioConfirmation(current.documents, operation, signal);
+        const token = await current.token;
+        signal.throwIfAborted();
+        if (approved.current !== current || current.deadline <= Date.now()) {
+          throw new AudioConfirmationError('Подтвердите обработку аудио и право на материалы перед отправкой.');
+        }
+        const headers = await issueAudioConfirmation(current.documents, token, operation, signal).catch((failure: unknown) => {
+          if (failure instanceof AudioConfirmationError && failure.requiresApproval && approved.current === current) clearChoices();
+          throw failure;
+        });
         if (approved.current !== current || current.deadline <= Date.now()) {
           throw new AudioConfirmationError('Подтвердите обработку аудио и право на материалы перед отправкой.');
         }
@@ -56,6 +65,7 @@ export function ProcessPage({ adapters, audioLanguage, onAudioLanguageChange }: 
     approved.current = null;
     setChoices({ consent: false, materials: false });
     setDeadline(0);
+    setApprovalError('');
   }
 
   async function revokeAudio() {
@@ -78,7 +88,19 @@ export function ProcessPage({ adapters, audioLanguage, onAudioLanguageChange }: 
   function changeChoice(name: keyof typeof choices, checked: boolean) {
     const next = { ...choices, [name]: checked };
     const expires = next.consent && next.materials ? Date.now() + confirmationLifetime : 0;
-    approved.current = expires ? { documents, deadline: expires } : null;
+    setApprovalError('');
+    approved.current = null;
+    if (expires) {
+      const token = pending.current.catch(() => undefined).then(() => approveAudio(documents));
+      const approval = { documents, deadline: expires, token };
+      approved.current = approval;
+      pending.current = token;
+      void token.catch((failure: unknown) => {
+        if (approved.current !== approval) return;
+        clearChoices();
+        setApprovalError(failure instanceof Error ? failure.message : 'Не удалось подтвердить обработку аудио.');
+      });
+    }
     setChoices(next);
     setDeadline(expires);
   }
@@ -158,6 +180,7 @@ export function ProcessPage({ adapters, audioLanguage, onAudioLanguageChange }: 
               <button type="button" className="button secondary" disabled={revoking} onClick={() => void revokeAudio()}>
                 Отозвать разрешения на аудио
               </button>
+              {approvalError ? <p role="alert">{approvalError}</p> : null}
               {withdrawal ? <p role={withdrawal.ok ? 'status' : 'alert'}>{withdrawal.message}</p> : null}
             </> : null}
             {workspace.view === 'result' && workspace.result && workspace.source ? <>

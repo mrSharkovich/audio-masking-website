@@ -225,18 +225,21 @@ class MigrationTests(unittest.TestCase):
 
     @staticmethod
     def snapshot(db):
-        return {table: [tuple(row) for row in db.execute(f"SELECT * FROM {table}")]
-                for table in ("users", "sessions", "experiments", "quality_results", "transcripts", "notes")}
+        rows = {table: [tuple(row) for row in db.execute(f"SELECT * FROM {table}")]
+                for table in ("sessions", "experiments", "quality_results", "transcripts", "notes")}
+        rows["users"] = [tuple(row) for row in db.execute("SELECT id, name, email, password_hash FROM users")]
+        return rows
 
     def test_filled_database_reopens_and_concurrent_migration_preserves_every_row(self):
         before = self.create_v1()
 
         def reopen():
             with AccountStore(self.path).connect() as db:
-                self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 4)
+                self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 5)
                 self.assertEqual(db.execute("PRAGMA foreign_keys").fetchone()[0], 1)
                 self.assertFalse(db.execute("PRAGMA foreign_key_check").fetchall())
                 self.assertEqual(self.snapshot(db), before)
+                self.assertEqual(db.execute("SELECT transcript_generation FROM users").fetchone()[0], 0)
                 self.assertEqual(db.execute("SELECT count(*) FROM consent_events").fetchone()[0], 0)
 
         with ThreadPoolExecutor(max_workers=4) as pool:

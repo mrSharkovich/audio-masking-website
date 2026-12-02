@@ -2,6 +2,7 @@ import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { it, expect, vi } from 'vitest';
 import { App } from '../App';
+import { AccountExperiments } from './AccountExperiments';
 import type { Dashboard, Experiment } from '../adapters/httpAccount';
 import { exportResults, resultRows } from './accountResults';
 
@@ -120,6 +121,7 @@ it('requests the next history page and returns to the first without exposing oth
   const fetcher = vi.fn<typeof fetch>(async (url) => {
     if (url === '/api/account/session') return Response.json(researcher);
     if (url === '/api/account/legal/account') return Response.json({ missing: [] });
+    if (url === '/api/account/experiments/selection?ids=e1') return Response.json({ experiments: [sample], notes: [] });
     if (String(url).startsWith('/api/account/dashboard?offset=20')) {
       return Response.json({ experiments: [{ ...sample, id: 'later', filename: 'Следующая страница.wav' }], notes: [] });
     }
@@ -142,10 +144,39 @@ it('requests the next history page and returns to the first without exposing oth
   await waitFor(() => expect(screen.getByRole('button', { name: 'Далее' })).toBeEnabled());
   await user.click(screen.getByRole('button', { name: 'Далее' }));
   await user.click(await screen.findByRole('checkbox', { name: /Следующая страница.wav/ }));
-  await user.click(screen.getByRole('button', { name: 'Сравнить выбранные' }));
+  const compare = screen.getByRole('button', { name: 'Сравнить выбранные' });
+  await waitFor(() => expect(compare).toBeEnabled());
+  await user.click(compare);
   const table = screen.getByRole('table');
   expect(within(table).getByRole('checkbox', { name: /Запись.wav/ })).toBeChecked();
   expect(within(table).getByRole('checkbox', { name: /Следующая страница.wav/ })).toBeChecked();
+});
+
+it('refreshes selected experiments and notes and blocks comparison exports after deletion', async () => {
+  const second = { ...sample, id: 'e2', filename: 'Вторая.wav' };
+  const page = { experiments: [sample, second], notes: [note] };
+  const user = userEvent.setup();
+  const onDelete = vi.fn();
+  const { rerender } = render(<AccountExperiments data={page} table onDelete={onDelete} />);
+  await user.selectOptions(screen.getByLabelText('Пара сравнения'), 'masked');
+  await user.click(screen.getByRole('checkbox', { name: /Запись.wav/ }));
+  await user.click(screen.getByRole('checkbox', { name: /Вторая.wav/ }));
+  await user.click(screen.getByRole('button', { name: 'Сравнить выбранные' }));
+  expect(screen.getByText('Наблюдение')).toBeVisible();
+
+  const updated = { ...sample, filename: 'Обновлённая.wav', transcripts: [] };
+  rerender(<AccountExperiments data={{ experiments: [updated, second], notes: [] }} table onDelete={onDelete} />);
+  expect(screen.getByRole('checkbox', { name: /Обновлённая.wav/ })).toBeChecked();
+  expect(screen.queryByText('Наблюдение')).toBeNull();
+  expect(screen.getByRole('button', { name: 'Экспорт CSV' })).toBeEnabled();
+
+  vi.stubGlobal('fetch', vi.fn<typeof fetch>(async () => Response.json({ experiments: [], notes: [] })));
+  rerender(<AccountExperiments data={{ experiments: [updated], notes: [] }} table onDelete={onDelete} />);
+  expect(screen.getByRole('button', { name: 'Экспорт CSV' })).toBeDisabled();
+  expect(await screen.findByText('Некоторые выбранные эксперименты удалены или недоступны.')).toBeVisible();
+  expect(screen.queryByText('Вторая.wav')).toBeNull();
+  expect(screen.getByRole('button', { name: 'Экспорт CSV' })).toBeDisabled();
+  expect(screen.getByRole('button', { name: 'Экспорт Markdown' })).toBeDisabled();
 });
 
 

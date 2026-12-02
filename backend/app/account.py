@@ -329,6 +329,8 @@ class Accounts:
         @router.delete("/privacy/transcripts", status_code=204)
         def delete_transcripts(request: Request):
             with self.transaction(request, write=True) as (db, user):
+                db.execute("UPDATE users SET transcript_generation = transcript_generation + 1 WHERE id = ?",
+                           (user["id"],))
                 db.execute("""DELETE FROM transcripts WHERE experiment_id IN
                               (SELECT id FROM experiments WHERE user_id = ?)""", (user["id"],))
 
@@ -413,6 +415,13 @@ class Accounts:
             with self.transaction(request, write=True, consent=True) as (db, user):
                 db.execute("UPDATE users SET name = ? WHERE id = ?", (data.name, user["id"]))
             return dict(user, name=data.name)
+
+        @router.get("/experiments/selection")
+        def selected_experiments(request: Request, ids: list[UUID] = Query(min_length=1, max_length=50)):
+            with self.transaction(request) as (db, user):
+                return self.store.dashboard(user["id"], db=db, limit=50, linked_notes=True,
+                                            include_experiments=False, include_notes=False,
+                                            selected_ids=tuple(map(str, ids)))
 
         @router.get("/dashboard")
         def dashboard(request: Request, offset: int = Query(0, ge=0, le=2_147_483_647),

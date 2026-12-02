@@ -21,7 +21,7 @@ it.each([['ru', 'gigaam-multi'], ['en', 'whisper']] as const)('sends file and %s
   expect(headers.has('Content-Type')).toBe(false);
 });
 
-it.each([400, 413, 415, 422, 503, 504, 502, 500])('handles HTTP %s without trusting error text or fake transcripts', async (status) => {
+it.each([400, 408, 413, 415, 422, 503, 504, 502, 500])('handles HTTP %s without trusting error text or fake transcripts', async (status) => {
   const fetcher = vi.fn().mockResolvedValue(response({ error: { code: 'asr_unavailable', message: 'private/server/path' }, text: 'FAKE TEXT' }, status));
   const result = await createHttpTranscriptionAdapter({ fetcher }).transcribe(syntheticWav(), 'ru');
   expect(result.status).toBe(status === 503 ? 'unavailable' : 'error');

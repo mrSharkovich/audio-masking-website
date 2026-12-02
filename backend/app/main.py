@@ -5,7 +5,6 @@ from typing import Mapping
 from threading import BoundedSemaphore, Event
 from time import monotonic
 from ipaddress import ip_address
-from contextlib import nullcontext
 import sqlite3
 import wave
 
@@ -34,6 +33,10 @@ from .legal import AUDIO_PATHS
 
 def error(status: int, code: str, message: str) -> JSONResponse:
     return JSONResponse({"error": {"code": code, "message": message}}, status_code=status)
+
+
+# Allow a full 25 MiB ASR upload at about 1.2 Mbit/s, independently of inference.
+ASR_UPLOAD_TIMEOUT_SECONDS = 180
 
 
 class BodyLimit:
@@ -78,7 +81,8 @@ class BodyLimit:
             return await self.app(scope, receive, send)
         masking = scope["path"] == "/api/masking/process"
         quality = scope["path"] == "/api/quality/evaluate"
-        timeout = self.quality_timeout if quality else self.masking_timeout
+        timeout = (10 if account else self.quality_timeout if quality else
+                   self.masking_timeout if masking else ASR_UPLOAD_TIMEOUT_SECONDS)
         limit = 64 * 1024 if account else self.quality_limit if quality else self.limit
         if masking:
             scope["audiomask.masking_deadline"] = monotonic() + self.masking_timeout
@@ -87,7 +91,7 @@ class BodyLimit:
         body = bytearray()
         limit_response = None
         try:
-            with fail_after(10 if account else timeout) if account or masking or quality else nullcontext():
+            with fail_after(timeout):
                 while True:
                     message = await receive()
                     if message["type"] == "http.disconnect":
@@ -105,7 +109,7 @@ class BodyLimit:
             if quality:
                 return await error(504, "quality_timeout", "Истекло время загрузки аудио.")(scope, receive, send)
             if not masking:
-                raise
+                return await error(408, "upload_timeout", "Истекло время загрузки аудиофайла.")(scope, receive, send)
             limit_response = error(504, "masking_timeout", "Истекло время загрузки аудиофайла.")
         if limit_response is not None:
             return await limit_response(scope, receive, send)
@@ -391,7 +395,7 @@ def create_app(settings: Settings | None = None, adapters: Mapping[str, AsrAdapt
                   "properties": {"file": {"type": "string", "format": "binary"},
                                  "language": {"type": "string", "enum": ["ru", "en"]}}
               }}}}},
-              responses={413: {"description": "Upload too large"}, 415: {"description": "Unsupported audio"},
+              responses={408: {"description": "Upload timeout"}, 413: {"description": "Upload too large"}, 415: {"description": "Unsupported audio"},
                          422: {"description": "Invalid form"}, 503: {"description": "ASR unavailable"},
                          502: {"description": "ASR failed"}, 504: {"description": "ASR timeout"},
                          500: {"description": "Internal error"}})
@@ -430,7 +434,8 @@ def create_app(settings: Settings | None = None, adapters: Mapping[str, AsrAdapt
                     standalone = "x-audiomask-experiment" not in request.headers and recording == "original"
                     if user is not None and recording in {"original", "masked", "demasked"} and (experiment or standalone):
                         await accounts.record(request, accounts.store.transcript, user, experiment, upload.filename,
-                                              result._duration, recording, result, result._sha256)
+                                              result._duration, recording, result, result._sha256,
+                                              request.state.transcript_generation)
                     elif user is not None and "x-audiomask-experiment" in request.headers:
                         request.state.history_failed = True
                     return JSONResponse(result.model_dump(), headers=accounts.audio_headers(request))

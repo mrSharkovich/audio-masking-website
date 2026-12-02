@@ -11,6 +11,7 @@ function httpError(status: number, body: unknown): OperationValue<string> {
   const code = object(body) && object(body.error) ? body.error.code : undefined;
   switch (status) {
     case 400: return failure('Некорректный запрос распознавания. Проверьте файл и язык.');
+    case 408: return failure('Истекло время загрузки аудиофайла на сервер. Повторите запрос.');
     case 413: return failure('Аудиофайл превышает допустимый размер загрузки.');
     case 415: return failure(audioMessage);
     case 422: return failure('Не удалось проверить аудиофайл или язык. Выберите непустую аудиозапись и язык ru или en.');

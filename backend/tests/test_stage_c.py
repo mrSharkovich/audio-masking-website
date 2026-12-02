@@ -186,7 +186,7 @@ class StageCTests(unittest.TestCase):
             db.execute("INSERT INTO users VALUES (1,'Demo','legacy@example.test','hash')")
             db.execute("INSERT INTO experiments VALUES ('legacy',1,'legacy.wav','wav',1,'2026-11-30','completed',NULL,NULL,NULL)")
         with AccountStore(old).connect() as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 4)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 5)
             self.assertEqual(db.execute("SELECT id FROM experiments").fetchone()[0], "legacy")
             self.assertFalse(db.execute("SELECT 1 FROM experiment_audio").fetchall())
             self.assertFalse(db.execute("PRAGMA foreign_key_check").fetchall())

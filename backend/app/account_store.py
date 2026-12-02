@@ -98,17 +98,22 @@ CREATE INDEX audio_confirmation_binding ON audio_confirmations(binding_hash);
 CREATE INDEX note_owner_date ON notes(user_id, updated_at DESC, id DESC);
 """
 
+TRANSCRIPT_GENERATION_SCHEMA = """
+ALTER TABLE users ADD COLUMN transcript_generation INTEGER NOT NULL DEFAULT 0;
+"""
+
+
 def migrate(db):
-    if db.execute("PRAGMA user_version").fetchone()[0] == 4:
+    if db.execute("PRAGMA user_version").fetchone()[0] == 5:
         return
     with db:
         db.execute("BEGIN IMMEDIATE")
         version = db.execute("PRAGMA user_version").fetchone()[0]
-        if version == 4:
+        if version == 5:
             return
-        if version not in (0, 1, 2, 3):
+        if version not in (0, 1, 2, 3, 4):
             raise sqlite3.DatabaseError("Unsupported account database schema")
-        for schema in (SCHEMA, LEGAL_SCHEMA, PRIVACY_SCHEMA, INTEGRITY_SCHEMA)[version:]:
+        for schema in (SCHEMA, LEGAL_SCHEMA, PRIVACY_SCHEMA, INTEGRITY_SCHEMA, TRANSCRIPT_GENERATION_SCHEMA)[version:]:
             for statement in schema.split(";"):
                 if statement.strip():
                     db.execute(statement)
@@ -120,7 +125,7 @@ def migrate(db):
                 """)
         if db.execute("PRAGMA foreign_key_check").fetchone():
             raise sqlite3.IntegrityError("Account database contains invalid foreign keys")
-        db.execute("PRAGMA user_version = 4")
+        db.execute("PRAGMA user_version = 5")
 
 
 def now():
@@ -201,9 +206,9 @@ class AccountStore:
                     return False
             return True
 
-    def transcript(self, user, experiment_id, filename, duration, recording, result, digest, *, db=None):
+    def transcript(self, user, experiment_id, filename, duration, recording, result, digest, generation, *, db=None):
         with (self.connect() if db is None else nullcontext(db)) as db:
-            if not self.saves_transcripts(db, user):
+            if generation != self.transcript_generation(db, user) or not self.saves_transcripts(db, user):
                 return True
             if experiment_id is None:
                 experiment_id = self.insert_experiment(db, user, filename, duration, "transcription")
@@ -215,6 +220,10 @@ class AccountStore:
                 SELECT id, ?, ?, ?, ? FROM experiments WHERE user_id = ? AND id = ?
                 ON CONFLICT(experiment_id, recording, model) DO UPDATE SET text = excluded.text
             """, (recording, result.model, result.language, result.text, user, experiment_id)).rowcount)
+
+    @staticmethod
+    def transcript_generation(db, user):
+        return db.execute("SELECT transcript_generation FROM users WHERE id = ?", (user,)).fetchone()[0]
 
     @staticmethod
     def saves_transcripts(db, user):
@@ -245,13 +254,18 @@ class AccountStore:
             FROM experiments WHERE user_id = :user
             """, {"user": user}).fetchone())
 
-    def dashboard(self, user, *, db=None, limit=20, offset=0, notes_offset=0, linked_notes=False, include_experiments=True, include_notes=True):
+    def dashboard(self, user, *, db=None, limit=20, offset=0, notes_offset=0, linked_notes=False, include_experiments=True,
+                  include_notes=True, selected_ids=()):
         with (self.connect() if db is None else nullcontext(db)) as db:
             if not db.in_transaction:
                 db.execute("BEGIN")
             rows = db.execute("""SELECT * FROM experiments WHERE user_id = ?
                                  ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?""",
                               (user, limit + 1, offset)).fetchall() if include_experiments else []
+            if selected_ids:
+                selected_placeholders = ",".join("?" for _ in selected_ids)
+                rows = db.execute(f"""SELECT * FROM experiments WHERE user_id = ?
+                                      AND id IN ({selected_placeholders})""", (user, *selected_ids)).fetchall()
             more_experiments = len(rows) > limit
             experiments = {row["id"]: dict(row, quality={}, transcripts=[]) for row in rows[:limit]}
             placeholders = ",".join("?" for _ in experiments)

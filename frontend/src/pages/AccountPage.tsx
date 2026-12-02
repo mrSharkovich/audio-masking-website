@@ -179,7 +179,7 @@ function AccountWorkspace({ user, onUser }: { user: AccountUser; onUser: (value:
         : section === 'Заметки' ? <Notes notes={data.notes} experiments={data.experiments} busy={busy || pageLoading} mutate={mutate}
           previousExperiments={offset > 0 ? () => setOffset(Math.max(0, offset - pageSize)) : undefined}
           nextExperiments={data.next_offset !== undefined ? () => setOffset(data.next_offset ?? offset) : undefined} />
-          : <AccountExperiments key={section} data={data} table={table}
+          : <AccountExperiments key={section} data={data} table={table} updating={busy || pageLoading}
             onDelete={(id) => void mutate(`experiments/${id}`, 'DELETE')} />}
       {paged && data && pageLoading ? <p role="status">Загружаем страницу…</p> : null}
       {paged && !loadError && (page > 0 || next !== undefined) ? <nav className="account-actions" aria-label="Страницы результатов">

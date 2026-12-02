@@ -21,7 +21,9 @@ export interface LegalDocument {
 export type AudioOperation = 'masking' | 'quality' | 'asr';
 export type AudioAuthorization = (operation: AudioOperation, signal: AbortSignal) => Promise<Record<string, string>>;
 
-export class AudioConfirmationError extends Error {}
+export class AudioConfirmationError extends Error {
+  constructor(message: string, readonly requiresApproval = false) { super(message); }
+}
 
 export function legalDocuments(signal: AbortSignal) {
   return accountRequest<LegalDocument[]>('legal/documents', 'GET', undefined, signal);
@@ -33,19 +35,29 @@ export function documentChoice(documents: LegalDocument[], id: DocumentId, confi
   return { confirmed, version: document.version, sha256: document.sha256 };
 }
 
-export async function issueAudioConfirmation(documents: LegalDocument[], operation: AudioOperation, signal: AbortSignal) {
+async function requestAudioToken(documents: LegalDocument[], operation: AudioOperation | 'approval', approval?: string, signal?: AbortSignal) {
   try {
     const { token } = await accountRequest<{ token: string }>('legal/audio', 'POST', {
       consent: documentChoice(documents, 'audio-consent', true),
       materials: documentChoice(documents, 'audio-policy', true),
       operation,
+      approval,
     }, signal);
-    signal.throwIfAborted();
+    signal?.throwIfAborted();
     if (!token) throw new Error('Сервер не выдал подтверждение обработки аудио.');
-    return { 'X-AudioMask-Audio-Confirmation': token };
+    return token;
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Не удалось подтвердить обработку аудио.';
-    throw new AudioConfirmationError(error instanceof AccountRequestError && error.status === 409
-      ? `${message} Если документы обновились, обновите страницу.` : message);
+    throw new AudioConfirmationError(message,
+      error instanceof AccountRequestError && (error.status === 409 || error.status === 401));
   }
+}
+
+export function approveAudio(documents: LegalDocument[]) {
+  return requestAudioToken(documents, 'approval');
+}
+
+export async function issueAudioConfirmation(documents: LegalDocument[], approval: string, operation: AudioOperation, signal: AbortSignal) {
+  const token = await requestAudioToken(documents, operation, approval, signal);
+  return { 'X-AudioMask-Audio-Confirmation': token };
 }

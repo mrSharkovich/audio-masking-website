@@ -109,14 +109,53 @@ it('sends no audio with absent or partial approval and resets both choices for a
   await submit();
   expect(await screen.findByText('Тестовый результат')).toBeVisible();
   const calls = fetcher.mock.calls.filter(([url]) => url === base + 'audio' || url === '/api/asr/transcribe');
-  expect(calls.map(([url]) => url)).toEqual([base + 'audio', '/api/asr/transcribe']);
-  expect(JSON.parse(String(calls[0][1]?.body))).toMatchObject({ operation: 'asr', consent: { confirmed: true }, materials: { confirmed: true } });
-  expect(new Headers(calls[1][1]?.headers).get('X-AudioMask-Audio-Confirmation')).toBe('single-use');
+  expect(calls.map(([url]) => url)).toEqual([base + 'audio', base + 'audio', '/api/asr/transcribe']);
+  expect(JSON.parse(String(calls[0][1]?.body))).toMatchObject({ operation: 'approval', consent: { confirmed: true }, materials: { confirmed: true } });
+  expect(JSON.parse(String(calls[1][1]?.body))).toMatchObject({ operation: 'asr', approval: 'single-use' });
+  expect(new Headers(calls[2][1]?.headers).get('X-AudioMask-Audio-Confirmation')).toBe('single-use');
   select('second.wav');
   expect(consent).not.toBeChecked();
   expect(screen.getByRole('checkbox', { name: /Подтверждаю право на материалы/ })).not.toBeChecked();
   await submit();
   expect(await screen.findByText(/Подтвердите обработку аудио и право на материалы перед отправкой/)).toBeVisible();
   expect(fetcher.mock.calls.filter(([url]) => url === '/api/asr/transcribe')).toHaveLength(1);
+});
+
+it('clears revoked audio choices and requires two new checks before uploading', async () => {
+  window.history.replaceState(null, '', '/process');
+  let approvals = 0;
+  let revoked = false;
+  const fetcher = vi.fn<typeof fetch>(async (url, init) => {
+    if (url === base + 'documents') return Response.json(legalCatalog);
+    if (url === base + 'audio') {
+      const body = JSON.parse(String(init?.body));
+      if (body.operation === 'approval') return Response.json({ token: `approval-${++approvals}` });
+      if (revoked && body.approval === 'approval-1') {
+        return Response.json({ detail: 'Подтвердите обработку аудио и право на материалы заново.' }, { status: 409 });
+      }
+      return Response.json({ token: 'single-use' });
+    }
+    if (url === '/api/asr/transcribe') return Response.json({ language: 'ru', model: 'gigaam-multi', text: 'Новый результат' });
+    return Response.json(null);
+  });
+  vi.stubGlobal('fetch', fetcher);
+  const user = userEvent.setup();
+  render(<App />);
+  fireEvent.change(screen.getByLabelText('Аудиофайл'), { target: { files: [syntheticWav()] } });
+  await confirmAudio(user);
+  await waitFor(() => expect(approvals).toBe(1));
+  revoked = true;
+  const submit = screen.getByRole('button', { name: 'Запустить транскрибацию' });
+  await user.click(submit);
+  expect(await screen.findByText('Подтвердите обработку аудио и право на материалы заново.')).toBeVisible();
+  expect(screen.getByRole('checkbox', { name: /Даю согласие на обработку собственных данных/ })).not.toBeChecked();
+  expect(screen.getByRole('checkbox', { name: /Подтверждаю право на материалы/ })).not.toBeChecked();
+  await user.click(submit);
+  expect(approvals).toBe(1);
+  expect(fetcher.mock.calls.some(([url]) => url === '/api/asr/transcribe')).toBe(false);
+  await confirmAudio(user);
+  await user.click(submit);
+  expect(await screen.findByText('Новый результат')).toBeVisible();
+  expect(approvals).toBe(2);
 });
 

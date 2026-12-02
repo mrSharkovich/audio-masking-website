@@ -1,7 +1,8 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
+import { accountRequest } from '../adapters/httpAccount';
 import { qualityComparisons, qualityMetrics } from '../adapters/httpQuality';
 import type { QualityComparison } from '../adapters/httpQuality';
-import type { AccountNote, Dashboard, Experiment } from '../adapters/httpAccount';
+import type { Dashboard, Experiment } from '../adapters/httpAccount';
 import { SaveFileButton } from '../components/SaveFileButton';
 import { dateLabel, exportResults, missing, modeLabels, modelLabels, pairLabels, recordingLabels, resultColumns, resultRows, statusLabels } from './accountResults';
 
@@ -35,8 +36,8 @@ export function ExperimentDetails({ experiment, remove }: { experiment: Experime
   </details>;
 }
 
-export function AccountExperiments({ data, table, onDelete }: {
-  data: Dashboard; table: boolean; onDelete: (id: string) => void;
+export function AccountExperiments({ data, table, updating = false, onDelete }: {
+  data: Dashboard; table: boolean; updating?: boolean; onDelete: (id: string) => void;
 }) {
   const [query, setQuery] = useState('');
   const [mode, setMode] = useState('');
@@ -44,14 +45,42 @@ export function AccountExperiments({ data, table, onDelete }: {
   const [matrix, setMatrix] = useState('');
   const [sort, setSort] = useState<'new' | 'old' | 'name' | 'matrix' | typeof qualityMetrics[number]>('new');
   const [pair, setPair] = useState<QualityComparison | ''>('');
-  const [selection, setSelection] = useState<Record<string, { experiment: Experiment; notes: AccountNote[] }>>({});
+  const [selection, setSelection] = useState<string[]>([]);
+  const [verified, setVerified] = useState<{ page: Dashboard; key: string; results?: Dashboard[] }>();
   const [compare, setCompare] = useState(false);
   const [deleting, setDeleting] = useState<string>();
   const matrices = [...new Set(data.experiments.flatMap((item) =>
     [item.selected_matrix, item.applied_matrix].filter((size) => size !== null)))].sort((a, b) => a - b);
-  const selected = Object.values(selection);
+  const pageExperiments = new Map(data.experiments.map((experiment) => [experiment.id, experiment]));
+  const offPageKey = selection.filter((id) => !pageExperiments.has(id)).join(',');
+  useEffect(() => {
+    if (!offPageKey || updating) return;
+    const controller = new AbortController();
+    const ids = offPageKey.split(',');
+    const requests = [];
+    for (let start = 0; start < ids.length; start += 50) {
+      const params = new URLSearchParams(ids.slice(start, start + 50).map((id) => ['ids', id]));
+      requests.push(accountRequest<Dashboard>(`experiments/selection?${params}`, 'GET', undefined, controller.signal));
+    }
+    void Promise.all(requests).then((results) => {
+      if (!controller.signal.aborted) setVerified({ page: data, key: offPageKey, results });
+    }).catch(() => {
+      if (!controller.signal.aborted) setVerified({ page: data, key: offPageKey });
+    });
+    return () => controller.abort();
+  }, [data, offPageKey, updating]);
+  const verification = verified?.page === data && verified.key === offPageKey ? verified : undefined;
+  const selectionReady = !updating && (!offPageKey || Boolean(verification?.results));
+  const otherPages = verification?.results ?? [];
+  const selectedById = new Map(otherPages.flatMap((page) => page.experiments).map((experiment) => [experiment.id, experiment]));
+  const selected = selection.flatMap((id) => {
+    const experiment = pageExperiments.get(id) ?? selectedById.get(id);
+    return experiment ? [experiment] : [];
+  });
+  const selectedIds = new Set(selected.map((experiment) => experiment.id));
   const pageNotes = data.linked_notes ?? data.notes;
-  const candidates = compare ? selected.map((entry) => entry.experiment) : data.experiments;
+  const comparing = compare && selectionReady && selected.length >= 2;
+  const candidates = compare ? comparing ? selected : [] : data.experiments;
   const visible = candidates.filter((item) => item.filename.toLocaleLowerCase('ru-RU').includes(query.trim().toLocaleLowerCase('ru-RU'))
     && (!mode || mode === item.mode) && (!status || status === item.status)
     && (!matrix || [item.selected_matrix, item.applied_matrix].some((size) => size === Number(matrix))));
@@ -65,15 +94,16 @@ export function AccountExperiments({ data, table, onDelete }: {
     };
     visible.sort((a, b) => rating(b) - rating(a));
   }
-  const selectedCount = visible.filter((item) => selection[item.id]).length;
-  const rows = table ? resultRows(visible, compare ? selected.flatMap((entry) => entry.notes) : pageNotes,
+  const selectedCount = visible.filter((item) => selectedIds.has(item.id)).length;
+  const rows = table ? resultRows(visible, comparing ? [...pageNotes, ...otherPages.flatMap((page) => page.linked_notes ?? page.notes)] : pageNotes,
     pair ? [pair] : qualityComparisons) : [];
-  const exportRows = selectedCount ? rows.filter((row) => selection[row.id]) : rows;
+  const selectionMissing = selectionReady && selected.length < selection.length;
+  const exportRows = selectedCount ? rows.filter((row) => selectedIds.has(row.id)) : selectionMissing ? [] : rows;
 
   if (!data.experiments.length && !compare) return <p>История пока пуста. <a href="/process">Перейти к обработке</a></p>;
   return <div className="account-stack">
     <p className="small-note">Фильтры применяются к текущей странице или выбранным экспериментам в режиме сравнения.</p>
-    {table && data.linked_notes_truncated ? <p className="small-note">В таблице показаны последние заметки к экспериментам страницы. Все заметки доступны в разделе «Заметки» и в JSON-выгрузке.</p> : null}
+    {table && (data.linked_notes_truncated || (comparing && otherPages.some((page) => page.linked_notes_truncated))) ? <p className="small-note">В таблице показаны последние заметки к экспериментам страницы. Все заметки доступны в разделе «Заметки» и в JSON-выгрузке.</p> : null}
     <div className="account-filters">
       <label>Название записи<input type="search" value={query} onChange={(event) => setQuery(event.target.value)} /></label>
       <label>Режим<select value={mode} onChange={(event) => setMode(event.target.value)}>
@@ -100,15 +130,19 @@ export function AccountExperiments({ data, table, onDelete }: {
     {table && !pair && (sort === 'PESQ' || sort === 'ViSQOL' || sort === 'ViSQOL_LATTICE')
       ? <p className="small-note">Оценки отсортированы по паре «Оригинал — маскированная».</p> : null}
     {table ? <div className="account-actions">
-      <button className="button secondary" disabled={!compare && selected.length < 2} onClick={() => setCompare(!compare)}>
+      <button className="button secondary" disabled={!compare && (!selectionReady || selected.length < 2)} onClick={() => setCompare(!compare)}>
         {compare ? 'Показать все эксперименты' : 'Сравнить выбранные'}
       </button>
-      {selected.length ? <button className="text-button" onClick={() => { setSelection({}); setCompare(false); }}>Сбросить выбор</button> : null}
+      {selection.length ? <button className="text-button" onClick={() => { setSelection([]); setCompare(false); }}>Сбросить выбор</button> : null}
       <SaveFileButton label="Экспорт CSV" filename="audiomask-experiments.csv" extension=".csv" showLabel
-        content={exportRows.length ? () => exportResults(exportRows, 'csv') : undefined} />
+        content={selectionReady && exportRows.length ? () => exportResults(exportRows, 'csv') : undefined} />
       <SaveFileButton label="Экспорт Markdown" filename="audiomask-experiments.md" extension=".md" showLabel
-        content={exportRows.length ? () => exportResults(exportRows, 'md') : undefined} />
+        content={selectionReady && exportRows.length ? () => exportResults(exportRows, 'md') : undefined} />
       <span role="status">{`Выбрано в таблице: ${selected.length}`}</span>
+      {offPageKey && !selectionReady ? <p role="status">{verification && !verification.results
+        ? 'Не удалось обновить выбранные эксперименты. Сбросьте выбор или обновите историю.'
+        : 'Обновляем выбранные эксперименты…'}</p> : null}
+      {selectionMissing ? <p role="status">Некоторые выбранные эксперименты удалены или недоступны.</p> : null}
     </div> : null}
     {!visible.length ? <p role="status">По заданным параметрам ничего не найдено.</p> : table
       ? <div className="account-table-wrap" role="region" aria-label="Таблица результатов экспериментов" tabIndex={0}>
@@ -117,16 +151,10 @@ export function AccountExperiments({ data, table, onDelete }: {
           <tbody>{rows.map(({ id, pair: rowPair, cells }, index) =>
             <tr key={id + rowPair}>
               <td>{!index || rows[index - 1].id !== id ? <input type="checkbox"
-                aria-label={`Выбрать эксперимент ${cells[0]} от ${cells[1]}`} checked={Boolean(selection[id])}
+                aria-label={`Выбрать эксперимент ${cells[0]} от ${cells[1]}`} checked={selectedIds.has(id)}
                 onChange={(event) => {
                   const checked = event.target.checked;
-                  const experiment = candidates.find((candidate) => candidate.id === id);
-                  setSelection((items) => {
-                    const next = { ...items };
-                    if (checked && experiment) next[id] = { experiment, notes: pageNotes.filter((note) => note.experiment_id === id) };
-                    else delete next[id];
-                    return next;
-                  });
+                  setSelection((items) => checked ? [...items, id] : items.filter((item) => item !== id));
                 }} /> : null}</td>
               {cells.map((cell, column) => column === 0 ? <th key={column} scope="row">{cell}</th> : <td key={column}>{cell}</td>)}
             </tr>)}</tbody>

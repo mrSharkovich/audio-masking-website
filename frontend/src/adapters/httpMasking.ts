@@ -1,7 +1,7 @@
 import { AudioConfirmationError, type AudioAuthorization } from './httpLegal';
 import { historyHeaders, reportHistoryFailure } from './httpAccount';
 import { maskingTestNotice, matrixSizes } from '../types/audio';
-import type { AudioResult, MaskingAdapter, MatrixSize, OperationValue } from '../types/audio';
+import type { AudioResult, MaskingAdapter, MaskingCancellation, MatrixSize, OperationValue } from '../types/audio';
 
 const object = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null;
 const failure = (message: string): OperationValue<AudioResult> => ({ status: 'error', message });
@@ -15,6 +15,7 @@ function httpError(status: number, body: unknown): OperationValue<AudioResult> {
   if (status === 413) return failure('Аудиофайл превышает допустимый размер загрузки.');
   if (status === 415) return failure('Не удалось декодировать аудио. Проверьте формат, целостность и длительность записи.');
   if (status === 422) return failure('Проверьте аудиофайл, режим и размер матрицы.');
+  if (status === 499) return failure('Сервер отменил обработку.');
   if (status === 504) return failure('Истекло время обработки на сервере.');
   return failure('Не удалось выполнить обработку.');
 }
@@ -43,7 +44,35 @@ async function readWav(value: unknown, name: string, signal: AbortSignal): Promi
 export function createHttpMaskingAdapter({ timeoutMs = 45000, fetcher, authorize }: {
   timeoutMs?: number; fetcher?: typeof fetch; authorize?: AudioAuthorization;
 } = {}): MaskingAdapter {
+  const operations = new WeakMap<AbortSignal, string | null>();
   return {
+    async cancel(signal): Promise<MaskingCancellation> {
+      const token = operations.get(signal);
+      if (token === undefined) return 'cancelled'; // The process request has not been sent.
+      if (token === null) return 'unknown';
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), Math.max(timeoutMs, 12000));
+      try {
+        while (!controller.signal.aborted) {
+          const response = await (fetcher ?? fetch)('/api/account/legal/audio/masking/cancel', {
+            method: 'POST', signal: controller.signal, cache: 'no-store',
+            headers: { ...historyHeaders(), 'X-AudioMask-Audio-Confirmation': token },
+          });
+          if (!response.ok || controller.signal.aborted) return 'unknown';
+          const body: unknown = await response.json();
+          if (!object(body)) return 'unknown';
+          const { status } = body;
+          if (status === 'cancelled' || status === 'completed' || status === 'finished') return status;
+          if (status !== 'cancelling') return 'unknown';
+          await new Promise((resolve) => setTimeout(resolve, 250));
+        }
+      } catch {
+        return 'unknown';
+      } finally {
+        clearTimeout(timer);
+      }
+      return 'unknown';
+    },
     async available(signal) {
       try {
         const response = await (fetcher ?? fetch)('/api/masking/status', { signal, cache: 'no-store' });
@@ -61,6 +90,7 @@ export function createHttpMaskingAdapter({ timeoutMs = 45000, fetcher, authorize
       signal?.addEventListener('abort', abort, { once: true });
       if (signal?.aborted) abort();
       let timedOut = false;
+      let phase: 'preparing' | 'requesting' | 'decoding' = 'preparing';
       const timer = setTimeout(() => { timedOut = true; abort(); }, timeoutMs);
       try {
         const confirmation = authorize ? await authorize('masking', controller.signal) : {};
@@ -69,6 +99,9 @@ export function createHttpMaskingAdapter({ timeoutMs = 45000, fetcher, authorize
         form.append('file', source);
         form.append('mode', options.mode);
         form.append('matrix', String(options.matrix));
+        const token = confirmation['X-AudioMask-Audio-Confirmation'];
+        if (signal) operations.set(signal, token ?? null);
+        phase = 'requesting';
         const response = await (fetcher ?? fetch)('/api/masking/process', {
           method: 'POST', body: form, signal: controller.signal, headers: { ...historyHeaders(), ...confirmation },
         });
@@ -89,6 +122,7 @@ export function createHttpMaskingAdapter({ timeoutMs = 45000, fetcher, authorize
           || (test && body.applied_matrix > options.matrix)) return failure('Сервер вернул некорректный результат обработки.');
         const fileName = test ? 'test-masked.wav' : 'masked.wav';
         const demaskedFileName = test ? 'test-demasked.wav' : 'demasked.wav';
+        phase = 'decoding';
         const audio = await readWav(body.masked, fileName, controller.signal);
         const demasked = await readWav(body.demasked, demaskedFileName, controller.signal);
         const details = { options, appliedMatrix: body.applied_matrix as MatrixSize, demasked, demaskedFileName };
@@ -97,7 +131,11 @@ export function createHttpMaskingAdapter({ timeoutMs = 45000, fetcher, authorize
           ...(test ? { testMasking: details } : { masking: details }) } };
       } catch (error) {
         if (timedOut) return failure('Истекло время ожидания обработки.');
-        if (controller.signal.aborted) return failure('Запрос обработки отменён.');
+        if (controller.signal.aborted) {
+          if (phase === 'decoding') return failure('Сервер завершил обработку. Декодирование результата прервано.');
+          if (phase === 'preparing') return failure('Отправка запроса обработки отменена.');
+          return failure('Запрос прерван. Статус обработки на сервере неизвестен.');
+        }
         if (error instanceof AudioConfirmationError) return failure(error.message);
         return failure('Не удалось получить результат от локального backend.');
       } finally {

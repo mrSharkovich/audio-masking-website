@@ -13,13 +13,14 @@ type Results = Partial<Record<TranscriptSource, { language: AudioLanguage; respo
 
 interface Props {
   source: File | null;
+  processingBlocked?: boolean;
   maskedResult?: AsrMaskedAudio | null;
   adapter: TranscriptionAdapter;
   audioLanguage: AudioLanguage;
   onAudioLanguageChange: (language: AudioLanguage) => void;
 }
 
-export function TranscriptionPanel({ source, maskedResult, adapter, audioLanguage, onAudioLanguageChange }: Props) {
+export function TranscriptionPanel({ source, maskedResult, adapter, audioLanguage, onAudioLanguageChange, processingBlocked }: Props) {
   const test = maskedResult?.testMasking;
   const details = test ?? maskedResult?.masking;
   const masked = maskedResult?.audio.size && (test || !maskedResult.demonstration) ? maskedResult.audio : null;
@@ -71,7 +72,7 @@ export function TranscriptionPanel({ source, maskedResult, adapter, audioLanguag
   }, [source, masked, demasked, adapter]);
 
   const run = async () => {
-    if (request.current || !selected.length) return;
+    if (processingBlocked || request.current || !selected.length) return;
     const controller = new AbortController();
     request.current = controller;
     const current = () => request.current === controller && !controller.signal.aborted;
@@ -114,7 +115,7 @@ export function TranscriptionPanel({ source, maskedResult, adapter, audioLanguag
   };
   return <section className="auxiliary-panel" aria-labelledby="transcription-heading">
     <div className="panel-title"><span className="section-index" aria-hidden="true">04</span><h3 id="transcription-heading">Транскрибация</h3><span className="quiet-tag">Необязательно</span>
-      <SaveFileButton label="Сохранить транскрипции" filename="audiomask-transcripts.txt" extension=".txt"
+      <SaveFileButton cancelOnUnmount label="Сохранить транскрипции" filename="audiomask-transcripts.txt" extension=".txt"
         disabled={operation.loading} content={entries.length ? report : undefined} />
     </div>
     <p>Текст отдельно для каждой записи. Аудиофайл отправляется локальному backend только при запуске распознавания.</p>
@@ -122,7 +123,6 @@ export function TranscriptionPanel({ source, maskedResult, adapter, audioLanguag
       {languageOrder.map((language) => <label key={language}><input type="radio" name="transcription-language" value={language} checked={audioLanguage === language} onChange={() => onAudioLanguageChange(language)} />{languages[language]}</label>)}
     </fieldset>
     <p className="small-note">Модель: {modelLabels[audioLanguage]}. Модель выбирает сервер по языку.</p>
-    <p className="small-note">Backend подготавливает аудио в WAV 16 кГц mono PCM16. Для MP3, M4A, FLAC, OGG и других поддерживаемых сжатых форматов нужен FFmpeg.</p>
     <fieldset className="quality-pairs transcription-sources" disabled={operation.loading}><legend>Какие записи распознать?</legend>
       {sources.map((item) => <label key={item}><input type="checkbox" disabled={!available[item]}
         checked={selection.includes(item)} onChange={(event) => {
@@ -131,7 +131,7 @@ export function TranscriptionPanel({ source, maskedResult, adapter, audioLanguag
         }} />{labels[item]}</label>)}
     </fieldset>
     <div className="form-actions">
-      <button type="button" className="button secondary" disabled={operation.loading || !selected.length} onClick={() => { void run(); }}>{operation.loading ? 'Распознавание…' : 'Запустить транскрибацию'}</button>
+      <button type="button" className="button secondary" disabled={processingBlocked || operation.loading || !selected.length} onClick={() => { void run(); }}>{operation.loading ? 'Распознавание…' : 'Запустить транскрибацию'}</button>
       {operation.loading ? <button type="button" className="button secondary" onClick={cancel}>Отменить запрос</button> : null}
     </div>
     <div role="status" aria-live="polite">{operation.loading ? <p>Ожидание ответа локального ASR…</p> : operation.message ? <p>{operation.message}</p> : null}</div>

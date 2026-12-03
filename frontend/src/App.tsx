@@ -5,7 +5,7 @@ import { ProcessPage } from './pages/ProcessPage';
 import { HowItWorksPage } from './pages/HowItWorksPage';
 import { AboutPage } from './pages/AboutPage';
 import { AccountPage } from './pages/AccountPage';
-import { currentAccount, type AccountUser } from './adapters/httpAccount';
+import { accountRequest, AccountRequestError, currentAccount, type AccountUser } from './adapters/httpAccount';
 import type { AudioAdapters, AudioLanguage } from './types/audio';
 
 import { legalLinks } from './adapters/httpLegal';
@@ -32,6 +32,8 @@ export function App({ adapters }: { adapters?: AudioAdapters }) {
   const [user, setUser] = useState<AccountUser | null>();
   const [sessionError, setSessionError] = useState('');
   const [sessionAttempt, setSessionAttempt] = useState(0);
+  const [loggingOut, setLoggingOut] = useState(false);
+  const [logoutError, setLogoutError] = useState('');
   useEffect(() => {
     const controller = new AbortController();
     void currentAccount(controller.signal)
@@ -68,15 +70,37 @@ export function App({ adapters }: { adapters?: AudioAdapters }) {
     window.history.pushState(null, '', url.pathname + url.hash);
     setPath(url.pathname);
   }
+  async function logout() {
+    if (loggingOut) return;
+    setLoggingOut(true);
+    setLogoutError('');
+    try {
+      await accountRequest('logout', 'POST');
+      setUser(null);
+    } catch (failure) {
+      if (failure instanceof AccountRequestError && failure.status === 401) setUser(null);
+      else setLogoutError(failure instanceof Error ? failure.message : 'Не удалось выполнить запрос.');
+    } finally {
+      setLoggingOut(false);
+    }
+  }
+
   const legal = legalLinks.find(({ id }) => path === `/${id}`);
   return <div onClick={navigate}>
     <a className="skip-link" href="#main-content">К содержимому страницы</a>
     <header className="site-header"><div className="header-inner"><Brand />
       <nav aria-label="Основная навигация">{pages.map((page) => <a key={page.path} href={page.path} aria-current={path === page.path ? 'page' : undefined}>{page.label}{page.path === '/account' && user ? <span className="nav-account-name"> · {user.name}</span> : null}</a>)}</nav>
-      <button type="button" className="theme-toggle" onClick={toggle} aria-label="Тёмная тема" aria-pressed={theme === 'dark'}><span aria-hidden="true">{theme === 'dark' ? '☾' : '☀'}</span><span>{theme === 'dark' ? 'Тёмная' : 'Светлая'}</span></button>
+      <div className="header-actions">
+        <button type="button" className="theme-toggle" onClick={toggle} aria-label="Тёмная тема"
+          title={theme === 'dark' ? 'Включить светлую тему' : 'Включить тёмную тему'} aria-pressed={theme === 'dark'}>
+          <span aria-hidden="true">{theme === 'dark' ? '☾' : '☀'}</span>
+        </button>
+        {user ? <button type="button" className="button secondary" disabled={loggingOut} onClick={() => void logout()}>Выйти</button> : null}
+      </div>
     </div></header>
     <main className="page-shell" id="main-content" ref={main} tabIndex={-1}>
-      {path === '/' ? <HomePage /> : path === '/process' ? <ProcessPage adapters={adapters} audioLanguage={audioLanguage} onAudioLanguageChange={setAudioLanguage} /> : path === '/how-it-works' ? <HowItWorksPage /> : path === '/about' ? <AboutPage /> : path === '/account'
+      {user && logoutError ? <p className="message error" role="alert">{logoutError}</p> : null}
+      {path === '/' ? <HomePage /> : path === '/process' ? <ProcessPage key={user?.id ?? 'guest'} signedIn={Boolean(user)} adapters={adapters} audioLanguage={audioLanguage} onAudioLanguageChange={setAudioLanguage} /> : path === '/how-it-works' ? <HowItWorksPage /> : path === '/about' ? <AboutPage /> : path === '/account'
         ? <AccountPage user={user} sessionError={sessionError} onUser={setUser} retry={() => {
           setSessionError('');
           setSessionAttempt((value) => value + 1);

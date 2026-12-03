@@ -1,57 +1,97 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { accountRequest, AccountRequestError } from '../adapters/httpAccount';
-import { documentChoice, legalLinks, type DocumentId } from '../adapters/httpLegal';
-import { LegalLoadStatus, useLegalDocuments } from '../components/LegalDocuments';
+import { documentChoice, grantAudioConsent, type ConsentStatus, type DocumentId } from '../adapters/httpLegal';
+import { AudioConsentGrant, LegalLinks, LegalLoadStatus, useLegalDocuments } from '../components/LegalDocuments';
 import { dateLabel } from './accountResults';
 
 interface PrivacyStatus {
   save_transcripts: boolean;
-  next_offset?: number | null;
-  account_consent_granted?: boolean;
   missing: DocumentId[];
-  consents: {
-    event_id: string;
-    document_id: DocumentId;
-    version: number;
-    action: 'withdrawn' | 'consented' | 'accepted' | 'confirmed';
-    created_at: string;
-  }[];
+  account_consent: ConsentStatus;
+  audio_consent: ConsentStatus;
 }
 
-const actions = { withdrawn: 'Отозвано', consented: 'Дано согласие', accepted: 'Принято', confirmed: 'Подтверждено' };
+type Feedback = { ok: boolean; message: string };
+
+const statuses = {
+  active: 'Действует', missing: 'Не предоставлено', withdrawn: 'Отозвано',
+  expired: 'Срок истёк', outdated: 'Требуется актуализация',
+};
+
+function ConsentDetails({ consent }: { consent: ConsentStatus }) {
+  return <>
+    <p>Статус: <strong>{statuses[consent.status]}</strong>
+      {consent.at ? <> · {consent.status === 'withdrawn' ? 'Отзыв' : 'Предоставление'} {dateLabel(consent.at)}</> : null}
+    </p>
+    {consent.status === 'active' && consent.expires ? <p>Действует до {dateLabel(new Date(consent.expires * 1000).toISOString())}</p> : null}
+    {consent.history?.length ? <details>
+      <summary className="account-disclosure">Последние события</summary>
+      <ul>{consent.history.slice(0, 3).map((item) => <li key={item.event_id}>
+        Редакция {item.version} · {item.action === 'withdrawn' ? 'Отозвано' : 'Дано согласие'} · {dateLabel(item.created_at)}
+      </li>)}</ul>
+    </details> : null}
+  </>;
+}
 
 export function AccountPrivacy({ onDeleted, onChanged }: { onDeleted: () => void; onChanged: () => void }) {
   const [data, setData] = useState<PrivacyStatus>();
-  const [offset, setOffset] = useState(0);
+  const [loading, setLoading] = useState(true);
+  const [draft, setDraft] = useState<boolean>();
   const [revision, setRevision] = useState(0);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
-  const needsConsent = data?.missing.includes('consent') ?? false;
-  const canWithdraw = data?.account_consent_granted ?? data?.consents.some((item) => item.document_id === 'consent' && item.action === 'consented');
-  const { documents, failed, retry } = useLegalDocuments(needsConsent);
+  const [saveFeedback, setSaveFeedback] = useState<Feedback>();
+  const [deleteFeedback, setDeleteFeedback] = useState<Feedback>();
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const deleteButton = useRef<HTMLButtonElement>(null);
+  const needsDocuments = Boolean(data && (data.account_consent.status !== 'active' || data.audio_consent.status !== 'active'));
+  const { documents, failed, retry } = useLegalDocuments(needsDocuments);
+  const preference = draft ?? data?.save_transcripts ?? false;
+  const dirty = data !== undefined && preference !== data.save_transcripts;
+  const preferenceBlocked = data !== undefined && !data.save_transcripts && data.missing.length > 0;
 
   useEffect(() => {
-    const controller = new AbortController();
-    void accountRequest<PrivacyStatus>(offset ? `privacy?offset=${offset}` : 'privacy', 'GET', undefined, controller.signal).then((status) => {
-      if (!controller.signal.aborted) setData(status);
-    }).catch((failure: unknown) => {
-      if (!controller.signal.aborted) setError(failure instanceof Error ? failure.message : 'Не удалось загрузить настройки.');
-    });
-    return () => controller.abort();
-  }, [revision, offset]);
+    if (busy) return;
+    let controller: AbortController | undefined;
+    function refresh() {
+      controller?.abort();
+      const request = new AbortController();
+      controller = request;
+      void accountRequest<PrivacyStatus>('privacy', 'GET', undefined, request.signal).then((status) => {
+        if (!request.signal.aborted) setData(status);
+      }).catch((failure: unknown) => {
+        if (!request.signal.aborted) setError(failure instanceof Error ? failure.message : 'Не удалось загрузить настройки.');
+      }).finally(() => { if (!request.signal.aborted) setLoading(false); });
+    }
+    refresh();
+    window.addEventListener('focus', refresh);
+    const interval = window.setInterval(refresh, 15000);
+    return () => {
+      controller?.abort();
+      window.removeEventListener('focus', refresh);
+      window.clearInterval(interval);
+    };
+  }, [busy, revision]);
 
-  async function run(operation: () => Promise<unknown>, success: string) {
+  async function run(operation: () => Promise<unknown>, success: string, report?: (feedback?: Feedback) => void) {
     if (busy) return;
     setError('');
     setNotice('');
+    report?.();
     setBusy(true);
     try {
       await operation();
-      setNotice(success);
+      if (report) report({ ok: true, message: success });
+      else setNotice(success);
     } catch (failure) {
       if (failure instanceof AccountRequestError && failure.status === 401) onDeleted();
-      else setError(failure instanceof Error ? failure.message : 'Не удалось выполнить запрос.');
+      else {
+        const message = failure instanceof Error ? failure.message : 'Не удалось выполнить запрос.';
+        if (report) report({ ok: false, message });
+        else setError(message);
+      }
+      if (failure instanceof AccountRequestError && failure.status === 409) retry();
     } finally { setBusy(false); }
   }
 
@@ -59,101 +99,103 @@ export function AccountPrivacy({ onDeleted, onChanged }: { onDeleted: () => void
     return run(async () => {
       await accountRequest(path, method, body);
       onChanged();
-      setOffset(0);
       setData(await accountRequest<PrivacyStatus>('privacy'));
     }, success);
   }
 
-  function changePassword(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    const form = event.currentTarget;
+  function savePreference() {
+    if (loading || !dirty || preferenceBlocked) return;
     void run(async () => {
-      await accountRequest('password', 'POST', Object.fromEntries(new FormData(form)));
-      form.reset();
-    }, 'Пароль изменён. Остальные сессии завершены.');
+      await accountRequest('privacy/transcripts', 'PATCH', { enabled: preference });
+      setData((current) => current && { ...current, save_transcripts: preference });
+      setDraft(undefined);
+    }, 'Настройки сохранены', setSaveFeedback);
+  }
+
+  function deleteTranscripts() {
+    if (!confirmDelete) return;
+    void run(async () => {
+      await accountRequest('privacy/transcripts', 'DELETE');
+      setConfirmDelete(false);
+      onChanged();
+    }, 'Сохранённые тексты удалены.', setDeleteFeedback);
   }
 
   return <>
     {error ? <p className="message error" role="alert">{error}</p> : null}
     {notice ? <p role="status">{notice}</p> : null}
-    <section className="account-note account-stack">
-      <h3>Согласия и подтверждения</h3>
-      {data ? <>
-        {needsConsent ? <form className="account-stack legal-choices" onSubmit={(event) => {
-          event.preventDefault();
-          const checked = new FormData(event.currentTarget).has('consent');
-          void update('legal/account/consent', 'POST', 'Согласие на обработку данных аккаунта предоставлено.',
-            documentChoice(documents, 'consent', checked));
-        }}>
-          {!documents.length ? <LegalLoadStatus failed={failed} retry={retry} /> : null}
-          <label><input name="consent" type="checkbox" required /> <span>Даю <a href="/consent" target="_blank" rel="noreferrer">согласие на обработку данных аккаунта</a>.</span></label>
-          <button className="button primary" disabled={busy || !documents.length}>Предоставить согласие</button>
-        </form> : null}
-        {canWithdraw ? <div className="account-stack">
-          <p>После отзыва новые аудиооперации и запись в кабинет будут недоступны. Вы сможете выгрузить данные и удалить аккаунт.</p>
-          <button className="button secondary" disabled={busy} onClick={() => void update('legal/account', 'DELETE', 'Согласие аккаунта отозвано.')}>Отозвать согласие аккаунта</button>
-        </div> : null}
-        <p>Отзыв аудиосогласия прекращает действие всех выданных разрешений аккаунта. Для новой обработки подтвердите согласие на странице аудио.</p>
-        <button className="button secondary" disabled={busy} onClick={() => void update('legal/audio', 'DELETE', 'Действующие разрешения на обработку аудио отозваны.')}>Отозвать разрешения на аудио</button>
-        {data.consents.length ? <ul>
-          {data.consents.map((item) => <li key={item.event_id}>
-            {legalLinks.find(({ id }) => id === item.document_id)?.label} · редакция {item.version} · {actions[item.action]} · {dateLabel(item.created_at)}
-          </li>)}
-        </ul> : <p>Подтверждений пока нет.</p>}
-        {offset > 0 || data.next_offset != null ? <nav className="account-actions" aria-label="Страницы согласий">
-          <button className="button secondary" disabled={!offset || busy} onClick={() => setOffset(Math.max(0, offset - 50))}>Назад</button>
-          <span>Страница {Math.floor(offset / 50) + 1}</span>
-          <button className="button secondary" disabled={data.next_offset == null || busy}
-            onClick={() => setOffset(data.next_offset ?? offset)}>Далее</button>
-        </nav> : null}
-      </> : error ? <button className="button secondary" onClick={() => { setError(''); setRevision((value) => value + 1); }}>Повторить загрузку</button>
-        : <p role="status">Загружаем настройки…</p>}
-    </section>
-    <section className="account-note account-stack">
-      <h3>Тексты транскрипций</h3>
-      <p>Настройка действует на новые сохранения. Распознавание и скачивание результата доступны в обоих режимах. Ранее сохранённые тексты остаются в истории, пока вы их не удалите.</p>
-      {data ? <div className="legal-choices">
-        <label><input type="checkbox" checked={data.save_transcripts} disabled={busy || (!data.save_transcripts && data.missing.length > 0)}
-          onChange={(event) => void update('privacy/transcripts', 'PATCH', 'Настройка сохранена.', { enabled: event.currentTarget.checked })} />
-          Сохранять тексты в истории</label>
-      </div> : null}
-      <form className="account-stack legal-choices" onSubmit={(event) => {
+    {data ? <>
+      {needsDocuments && !documents.length ? <LegalLoadStatus failed={failed} retry={retry} /> : null}
+      <section className="account-note account-stack">
+        <h3>Согласие на обработку данных аккаунта</h3>
+        <ConsentDetails consent={data.account_consent} />
+        <LegalLinks ids={['consent']} newTab />
+        {data.account_consent.status === 'active' ? <>
+          <p>Это согласие относится к данным аккаунта и предоставляется при регистрации. Аудиосогласие оформляется отдельно.</p>
+          <p>После отзыва новые аудиооперации и запись в кабинет будут недоступны. Удалить аккаунт можно в настройках профиля.</p>
+          <button type="button" className="button secondary" disabled={busy} onClick={() => void update('legal/account', 'DELETE', 'Согласие аккаунта отозвано.')}>Отозвать согласие аккаунта</button>
+        </> : <button type="button" className="button primary" disabled={busy || !documents.length}
+          onClick={() => void update('legal/account/consent', 'POST', 'Согласие на обработку данных аккаунта предоставлено.',
+            documentChoice(documents, 'consent', true))}>Дать согласие на обработку данных аккаунта</button>}
+      </section>
+      <section className="account-note account-stack">
+        <h3>Пользовательское соглашение</h3>
+        <p>Статус: <strong>{data.missing.includes('terms') ? 'Требуется принятие актуальной редакции' : 'Принято'}</strong></p>
+        <LegalLinks ids={['terms']} newTab />
+      </section>
+      <section className="account-note account-stack">
+        <h3>Согласие на обработку аудиозаписей</h3>
+        {data.audio_consent.status === 'missing' ? <p>Предоставляется отдельно. При регистрации аудиосогласие не оформляется.</p> : null}
+        <ConsentDetails consent={data.audio_consent} />
+        <LegalLinks ids={['audio-consent', 'audio-policy']} newTab />
+        {data.audio_consent.status === 'active' ? <>
+          <p>После отзыва новые операции будут недоступны. Текущие операции не сохранят результаты. Существующая история останется в кабинете.</p>
+          <button type="button" className="button secondary" disabled={busy} onClick={() => void update('legal/audio', 'DELETE', 'Аудиосогласие отозвано.')}>Отозвать согласие на обработку аудиозаписей</button>
+        </> : <AudioConsentGrant disabled={busy || !documents.length} onGrant={() => void run(async () => {
+          await grantAudioConsent(documents);
+          setData(await accountRequest<PrivacyStatus>('privacy'));
+        }, 'Согласие на обработку аудиозаписей предоставлено.')} />}
+      </section>
+    </> : error ? <button className="button secondary" onClick={() => { setError(''); setLoading(true); setRevision((value) => value + 1); }}>Повторить загрузку</button>
+      : <p role="status">Загружаем настройки…</p>}
+    <section className="account-note account-stack transcript-settings-card" aria-labelledby="transcript-settings-heading">
+      <h3 id="transcript-settings-heading">Сохранение транскрипций в истории</h3>
+      <p>Настройка действует на новые тексты распознавания. Ранее сохранённые тексты остаются в истории. Распознавание и скачивание результата доступны в обоих режимах.</p>
+      {data ? <form className="account-stack legal-choices" onSubmit={(event) => {
         event.preventDefault();
-        const form = event.currentTarget;
-        void update('privacy/transcripts', 'DELETE', 'Сохранённые тексты удалены.').then(() => form.reset());
+        savePreference();
       }}>
-        <label><input type="checkbox" required /> Подтверждаю удаление всех сохранённых текстов из истории.</label>
-        <button className="button secondary account-delete" disabled={busy}>Удалить сохранённые тексты</button>
-      </form>
+        <label><input type="checkbox" checked={preference} disabled={busy || loading || (preferenceBlocked && !preference)}
+          onChange={(event) => {
+            const checked = event.currentTarget.checked;
+            setDraft(checked === data.save_transcripts ? undefined : checked);
+            setSaveFeedback(undefined);
+          }} /> Сохранять тексты в истории</label>
+        {dirty ? <p className="small-note" role="status">Есть несохранённые изменения</p> : null}
+        <button className="button primary" disabled={busy || loading || !dirty || preferenceBlocked}>Сохранить настройки</button>
+      </form> : null}
+      {saveFeedback ? <p className={saveFeedback.ok ? undefined : 'message error'}
+        role={saveFeedback.ok ? 'status' : 'alert'}>{saveFeedback.message}</p> : null}
     </section>
-    <section className="account-note account-stack">
-      <h3>Выгрузка данных</h3>
-      <p>JSON включает профиль, историю экспериментов, метрики, сохранённые транскрипции, заметки и согласия.</p>
-      <a className="button secondary" href="/api/account/export" download="audiomask-data.json">Скачать мои данные</a>
+    <section className="account-note account-stack transcript-settings-card" aria-labelledby="transcript-deletion-heading">
+      <h3 id="transcript-deletion-heading">Удаление сохранённых транскрипций</h3>
+      <p>Удаляются все сохранённые тексты распознавания. Параметры экспериментов, оценки качества и заметки сохраняются.</p>
+      <button ref={deleteButton} type="button" className="button secondary account-delete" disabled={busy || !data}
+        aria-expanded={confirmDelete} aria-controls={confirmDelete ? 'transcript-deletion-confirmation' : undefined}
+        onClick={() => { setDeleteFeedback(undefined); setConfirmDelete(true); }}>Удалить сохранённые тексты</button>
+      {confirmDelete ? <div id="transcript-deletion-confirmation" className="account-stack">
+        <p>Удалить все сохранённые тексты из истории?</p>
+        <div className="account-actions">
+          <button type="button" className="button secondary account-delete" disabled={busy} onClick={deleteTranscripts}>Подтвердить удаление текстов</button>
+          <button type="button" className="text-button" disabled={busy} onClick={() => {
+            setConfirmDelete(false);
+            setDeleteFeedback(undefined);
+            deleteButton.current?.focus();
+          }}>Отмена</button>
+        </div>
+      </div> : null}
+      {deleteFeedback ? <p className={deleteFeedback.ok ? undefined : 'message error'}
+        role={deleteFeedback.ok ? 'status' : 'alert'}>{deleteFeedback.message}</p> : null}
     </section>
-    <form className="account-note account-stack account-access" onSubmit={changePassword}>
-      <h3>Смена пароля</h3>
-      <label>Текущий пароль<input name="current_password" type="password" autoComplete="current-password" maxLength={256} required /></label>
-      <label>Новый пароль<input name="new_password" type="password" autoComplete="new-password" minLength={12} maxLength={256} required /></label>
-      <p className="small-note">Новый пароль от 12 символов. После смены остальные сессии завершатся.</p>
-      <button className="button primary" disabled={busy}>Сменить пароль</button>
-    </form>
-    <form className="account-note account-stack account-access" onSubmit={(event) => {
-      event.preventDefault();
-      const form = new FormData(event.currentTarget);
-      void run(async () => {
-        await accountRequest('profile', 'DELETE', { current_password: form.get('current_password'), confirmed: form.has('confirmed') });
-        onDeleted();
-      }, 'Аккаунт удалён.');
-    }}>
-      <h3>Удаление аккаунта</h3>
-      <p>Профиль, история, метрики, транскрипции и заметки будут удалены из приложения. Все сессии завершатся. Сохранятся минимальные записи о согласиях и удалении без связи с профилем. Скачайте данные заранее, если они вам нужны.</p>
-      <label>Пароль для удаления аккаунта<input name="current_password" type="password" autoComplete="current-password" maxLength={256} required /></label>
-      <div className="legal-choices"><label><input name="confirmed" type="checkbox" required /> Подтверждаю удаление аккаунта и его данных</label></div>
-      <button className="button secondary account-delete" disabled={busy}>Удалить аккаунт</button>
-    </form>
   </>;
 }
-
-
-

@@ -3,6 +3,8 @@ import { readBytes } from '../test/audio';
 import userEvent from '@testing-library/user-event';
 import { expect, it, vi } from 'vitest';
 import { QualityPanel } from './QualityPanel';
+import { TranscriptionPanel } from './TranscriptionPanel';
+import type { TranscriptionAdapter } from '../types/audio';
 import { qualityInterpretation } from './qualityInterpretation';
 import type { QualityEvaluationAdapter, QualityScores } from '../adapters/httpQuality';
 
@@ -188,4 +190,25 @@ it.each(['cancel', 'replace'])('ignores a late response after %s', async (event)
   expect(evaluate.mock.calls[0][2].aborted).toBe(true);
   expect(screen.queryByText('4,321')).not.toBeInTheDocument();
   expect(screen.queryByText(/сравниваются копии аудио/)).not.toBeInTheDocument();
+});
+
+
+it('cancels the pending transcription and preserves the completed recording text', async () => {
+  let finish!: (value: Awaited<ReturnType<TranscriptionAdapter['transcribe']>>) => void;
+  const transcribe = vi.fn<TranscriptionAdapter['transcribe']>()
+    .mockResolvedValueOnce({ status: 'success', value: 'Готовый исходный текст' })
+    .mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+  const source = new File(['synthetic'], 'original.wav', { type: 'audio/wav' });
+  render(<TranscriptionPanel source={source} adapter={{ transcribe }} audioLanguage="ru" onAudioLanguageChange={vi.fn()}
+    maskedResult={{ experimentId: 'existing', audio, fileName: 'masked.wav', demonstration: false }} />);
+  fireEvent.click(screen.getByLabelText('Маскированная запись'));
+  fireEvent.click(screen.getByRole('button', { name: 'Запустить транскрибацию' }));
+  expect(await screen.findByText('Готовый исходный текст')).toBeVisible();
+  expect(transcribe).toHaveBeenCalledTimes(2);
+  fireEvent.click(screen.getByRole('button', { name: 'Отменить запрос' }));
+  expect(transcribe.mock.calls[1][2]?.aborted).toBe(true);
+  await act(async () => finish({ status: 'success', value: 'Поздний текст' }));
+  expect(screen.queryByText('Поздний текст')).not.toBeInTheDocument();
+  expect(screen.getByText('Готовый исходный текст')).toBeVisible();
+  expect(screen.getByRole('button', { name: 'Сохранить транскрипции' })).toBeEnabled();
 });

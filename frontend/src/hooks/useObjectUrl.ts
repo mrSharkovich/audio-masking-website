@@ -1,12 +1,15 @@
-import { useEffect, useState } from 'react';
+import { useLayoutEffect, useState } from 'react';
 
-export function useObjectUrl(blob: Blob | null): string | undefined {
-  const [resource, setResource] = useState<{ blob: Blob; url: string } | null>(null);
-  useEffect(() => {
-    if (!blob) return;
+export function useObjectUrl(blob: Blob | null, version = 0): string | undefined {
+  const [resource, setResource] = useState<{ blob: Blob; version: number; url: string } | null>(null);
+  useLayoutEffect(() => {
+    if (!blob) {
+      setResource(null);
+      return;
+    }
     const url = URL.createObjectURL(blob);
-    setResource({ blob, url });
+    setResource({ blob, version, url });
     return () => URL.revokeObjectURL(url);
-  }, [blob]);
-  return resource?.blob === blob ? resource.url : undefined;
+  }, [blob, version]);
+  return resource?.blob === blob && resource.version === version ? resource.url : undefined;
 }

@@ -1,43 +1,126 @@
-import { useEffect, useState } from 'react';
-import { accountRequest } from '../adapters/httpAccount';
-import { qualityComparisons, qualityMetrics } from '../adapters/httpQuality';
-import type { QualityComparison } from '../adapters/httpQuality';
-import type { Dashboard, Experiment } from '../adapters/httpAccount';
+import { Fragment, useEffect, useState } from 'react';
+import { readExperimentNotes, readExperimentSelection, type AccountNote, type Dashboard, type Experiment } from '../adapters/httpAccount';
+import { qualityComparisons, qualityMetrics, type QualityComparison } from '../adapters/httpQuality';
 import { SaveFileButton } from '../components/SaveFileButton';
-import { dateLabel, exportResults, missing, modeLabels, modelLabels, pairLabels, recordingLabels, resultColumns, resultRows, statusLabels } from './accountResults';
+import { dateLabel, exportResults, metricLabels, missing, modeLabels, pairLabels, qualityValue, resultRows, statusLabels, transcriptLabel } from './accountResults';
 
-export function ExperimentDetails({ experiment, remove }: { experiment: Experiment; remove?: () => void }) {
-  return <details className="account-experiment">
-    <summary><strong>{experiment.filename}</strong> <span>{dateLabel(experiment.created_at)} · {statusLabels[experiment.status]}</span></summary>
-    <div className="account-stack">
-      <dl className="account-details">
-        <div><dt>Формат</dt><dd>{experiment.format?.toUpperCase() ?? missing}</dd></div>
-        <div><dt>Длительность</dt><dd>{experiment.duration === null ? missing : `${experiment.duration.toLocaleString('ru-RU', { maximumFractionDigits: 3 })} с`}</dd></div>
-        <div><dt>Режим</dt><dd>{experiment.mode ? modeLabels[experiment.mode] : missing}</dd></div>
-        <div><dt>Выбранная матрица</dt><dd>{experiment.selected_matrix ?? missing}</dd></div>
-        <div><dt>Применённая матрица</dt><dd>{experiment.applied_matrix ?? missing}</dd></div>
-      </dl>
-      <h3>Оценки качества</h3>
-      {qualityComparisons.map((pair) => <div key={pair}><strong>{pairLabels[pair]}</strong><ul>
-        {qualityMetrics.map((metric) => {
-          const score = experiment.quality[pair]?.[metric];
-          return <li key={metric}>{metric === 'ViSQOL_LATTICE' ? 'ViSQOL с решёткой' : metric} · {score?.status === 'success'
-            ? score.value.toLocaleString('ru-RU') : score?.message ?? missing}</li>;
-        })}
-      </ul></div>)}
-      <h3>Транскрибации</h3>
-      {experiment.transcripts.length ? experiment.transcripts.map((item) =>
-        <div key={item.recording + item.model}>
-          <strong>{recordingLabels[item.recording]} · {modelLabels[item.model] ?? item.model}</strong>
-          <p className="account-prewrap">{item.text.trim() || 'Речь не распознана.'}</p>
-        </div>) : <p>{missing}</p>}
-      {remove ? <button className="button secondary account-delete" onClick={remove}>Удалить эксперимент</button> : null}
+const emptyCell = '—';
+
+function scoreLabel(experiment: Experiment, pair: QualityComparison, metric: typeof qualityMetrics[number]) {
+  const value = qualityValue(experiment, pair, metric, emptyCell);
+  return typeof value === 'number' ? value.toLocaleString('ru-RU', { maximumFractionDigits: 20 }) : value;
+}
+
+function ExperimentResults({ experiment, updating = false }: { experiment: Experiment; updating?: boolean }) {
+  async function transcriptText(item: Experiment['transcripts'][number]) {
+    const pages = await readExperimentSelection([experiment.id]);
+    const current = pages[0]?.experiments.find(({ id }) => id === experiment.id);
+    const transcript = current?.transcripts.find(({ recording, model }) => recording === item.recording && model === item.model);
+    if (!transcript?.text.trim()) throw new Error('Транскрипция удалена или недоступна.');
+    return transcript.text;
+  }
+  return <>
+    <h3>Параметры обработки</h3>
+    <dl className="account-details">
+      <div><dt>Формат</dt><dd>{experiment.format?.toUpperCase() ?? missing}</dd></div>
+      <div><dt>Длительность</dt><dd>{experiment.duration === null ? missing : `${experiment.duration.toLocaleString('ru-RU', { maximumFractionDigits: 3 })} с`}</dd></div>
+      <div><dt>Режим</dt><dd>{experiment.mode ? modeLabels[experiment.mode] : missing}</dd></div>
+      <div><dt>Выбранная матрица</dt><dd>{experiment.selected_matrix ?? missing}</dd></div>
+      <div><dt>Применённая матрица</dt><dd>{experiment.applied_matrix ?? missing}</dd></div>
+    </dl>
+    <h3>Оценки качества</h3>
+    <div className="account-table-wrap" role="region" aria-label="Оценки качества" tabIndex={0}>
+      <table className="account-table account-metrics-table" aria-label={`Оценки качества: ${experiment.filename}`}>
+        <thead><tr><th scope="col">Пара записей</th>{qualityMetrics.map((metric) => <th key={metric} scope="col">{metricLabels[metric]}</th>)}</tr></thead>
+        <tbody>{qualityComparisons.map((pair) => <tr key={pair}>
+          <th scope="row">{pairLabels[pair]}</th>
+          {qualityMetrics.map((metric) => <td key={metric}>{scoreLabel(experiment, pair, metric)}</td>)}
+        </tr>)}</tbody>
+      </table>
     </div>
+    <h3>Транскрибации</h3>
+    {experiment.transcripts.length ? experiment.transcripts.map((item) =>
+      <div key={item.recording + item.model}>
+        <strong>{transcriptLabel(item)}</strong>
+        <p className="account-prewrap">{item.text.trim() ? item.text : 'Речь не распознана.'}</p>
+        <SaveFileButton label={`Сохранить транскрипцию TXT: ${transcriptLabel(item)}`}
+          filename={`audiomask-${item.recording}.txt`} extension=".txt" disabled={updating}
+          content={item.text.trim() ? () => transcriptText(item) : undefined} />
+      </div>) : <p>{missing}</p>}
+  </>;
+}
+
+export function ExperimentDetails({ experiment }: { experiment: Experiment }) {
+  return <details className="account-experiment">
+    <summary className="account-disclosure"><strong>{experiment.filename}</strong> <span>{dateLabel(experiment.created_at)} · {statusLabels[experiment.status]}</span></summary>
+    <div className="account-stack"><ExperimentResults experiment={experiment} /></div>
   </details>;
 }
 
-export function AccountExperiments({ data, table, updating = false, onDelete }: {
-  data: Dashboard; table: boolean; updating?: boolean; onDelete: (id: string) => void;
+function LinkedNotes({ id, notes, truncated }: { id: string; notes: AccountNote[]; truncated: boolean }) {
+  const [page, setPage] = useState<{ notes: AccountNote[]; next_offset: number | null }>();
+  const [offset, setOffset] = useState(0);
+  const [busy, setBusy] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const visible = page?.notes ?? notes;
+
+  async function load(next: number) {
+    if (busy) return;
+    setBusy(true);
+    setFailed(false);
+    try {
+      setPage(await readExperimentNotes(id, next));
+      setOffset(next);
+    } catch { setFailed(true); }
+    finally { setBusy(false); }
+  }
+
+  return <>
+    <h3>Связанные заметки</h3>
+    {visible.length ? visible.map((note) => <p className="account-prewrap" key={note.id}>{note.text}</p>)
+      : <p>{truncated && !page ? 'Часть заметок загружается отдельно.' : 'Связанных заметок нет.'}</p>}
+    {truncated && !page ? <button className="text-button" disabled={busy} onClick={() => void load(0)}>Открыть список заметок</button> : null}
+    {page && (offset > 0 || page.next_offset !== null) ? <nav className="account-actions" aria-label="Страницы связанных заметок">
+      <button className="text-button" disabled={busy || offset === 0} onClick={() => void load(Math.max(0, offset - 20))}>Предыдущие заметки</button>
+      <button className="text-button" disabled={busy || page.next_offset === null} onClick={() => void load(page.next_offset ?? offset)}>Следующие заметки</button>
+    </nav> : null}
+    {failed ? <p role="alert">Не удалось загрузить связанные заметки.</p> : null}
+  </>;
+}
+
+function Comparison({ experiments, pairs }: { experiments: Experiment[]; pairs: readonly QualityComparison[] }) {
+  return <div className="account-table-wrap" role="region" aria-label="Сравнение оценок" tabIndex={0}>
+    <table className="account-table account-metrics-table" aria-label="Сравнение экспериментов">
+      <thead><tr><th scope="col">Пара записей</th><th scope="col">Метрика</th>
+        {experiments.map((experiment) => <th scope="col" key={experiment.id}>{experiment.filename} · {dateLabel(experiment.created_at)}</th>)}
+      </tr></thead>
+      <tbody>{pairs.flatMap((pair) => qualityMetrics.map((metric) => <tr key={pair + metric}>
+        <th scope="row">{pairLabels[pair]}</th><td>{metricLabels[metric]}</td>
+        {experiments.map((experiment) => <td key={experiment.id}>{scoreLabel(experiment, pair, metric)}</td>)}
+      </tr>))}</tbody>
+    </table>
+  </div>;
+}
+
+function resultSummary(experiment: Experiment) {
+  const pairs = qualityComparisons.filter((pair) => qualityMetrics.some((metric) => experiment.quality[pair]?.[metric]?.status === 'success')).length;
+  return [pairs ? `Оценено пар: ${pairs}` : '', experiment.transcripts.length ? `Транскрипций: ${experiment.transcripts.length}` : '']
+    .filter(Boolean).join(' · ') || missing;
+}
+
+async function allNotes(experimentId: string) {
+  const notes: AccountNote[] = [];
+  let offset: number | null = 0;
+  while (offset !== null) {
+    const page: Awaited<ReturnType<typeof readExperimentNotes>> = await readExperimentNotes(experimentId, offset);
+    notes.push(...page.notes);
+    offset = page.next_offset;
+  }
+  return notes;
+}
+
+export function AccountExperiments({ data, updating = false, onDelete }: {
+  data: Dashboard; updating?: boolean; onDelete: (id: string) => Promise<boolean>;
 }) {
   const [query, setQuery] = useState('');
   const [mode, setMode] = useState('');
@@ -45,46 +128,52 @@ export function AccountExperiments({ data, table, updating = false, onDelete }: 
   const [matrix, setMatrix] = useState('');
   const [sort, setSort] = useState<'new' | 'old' | 'name' | 'matrix' | typeof qualityMetrics[number]>('new');
   const [pair, setPair] = useState<QualityComparison | ''>('');
+  const [metric, setMetric] = useState<typeof qualityMetrics[number] | ''>('');
   const [selection, setSelection] = useState<string[]>([]);
-  const [verified, setVerified] = useState<{ page: Dashboard; key: string; results?: Dashboard[] }>();
+  const [verified, setVerified] = useState<{ page: Dashboard; key: string; revision: number; results?: Dashboard[] }>();
+  const [revision, setRevision] = useState(0);
   const [compare, setCompare] = useState(false);
   const [deleting, setDeleting] = useState<string>();
+  const [expanded, setExpanded] = useState<string[]>([]);
+  const [exportError, setExportError] = useState('');
+  const [unavailableIds, setUnavailableIds] = useState<string[]>([]);
+
   const matrices = [...new Set(data.experiments.flatMap((item) =>
     [item.selected_matrix, item.applied_matrix].filter((size) => size !== null)))].sort((a, b) => a - b);
   const pageExperiments = new Map(data.experiments.map((experiment) => [experiment.id, experiment]));
-  const offPageKey = selection.filter((id) => !pageExperiments.has(id)).join(',');
+  const verificationKey = (compare ? selection : selection.filter((id) => !pageExperiments.has(id))).join(',');
   useEffect(() => {
-    if (!offPageKey || updating) return;
+    if (!verificationKey || updating) return;
     const controller = new AbortController();
-    const ids = offPageKey.split(',');
-    const requests = [];
-    for (let start = 0; start < ids.length; start += 50) {
-      const params = new URLSearchParams(ids.slice(start, start + 50).map((id) => ['ids', id]));
-      requests.push(accountRequest<Dashboard>(`experiments/selection?${params}`, 'GET', undefined, controller.signal));
-    }
-    void Promise.all(requests).then((results) => {
-      if (!controller.signal.aborted) setVerified({ page: data, key: offPageKey, results });
+    void readExperimentSelection(verificationKey.split(','), controller.signal).then((results) => {
+      if (!controller.signal.aborted) setVerified({ page: data, key: verificationKey, revision, results });
     }).catch(() => {
-      if (!controller.signal.aborted) setVerified({ page: data, key: offPageKey });
+      if (!controller.signal.aborted) setVerified({ page: data, key: verificationKey, revision });
     });
     return () => controller.abort();
-  }, [data, offPageKey, updating]);
-  const verification = verified?.page === data && verified.key === offPageKey ? verified : undefined;
-  const selectionReady = !updating && (!offPageKey || Boolean(verification?.results));
-  const otherPages = verification?.results ?? [];
-  const selectedById = new Map(otherPages.flatMap((page) => page.experiments).map((experiment) => [experiment.id, experiment]));
+  }, [data, revision, updating, verificationKey]);
+
+  const verification = verified?.page === data && verified.key === verificationKey && verified.revision === revision ? verified : undefined;
+  const selectionReady = !updating && (!verificationKey || Boolean(verification?.results));
+  const checkedPages = verification?.results ?? [];
+  const selectedById = new Map(checkedPages.flatMap((page) => page.experiments).map((experiment) => [experiment.id, experiment]));
   const selected = selection.flatMap((id) => {
-    const experiment = pageExperiments.get(id) ?? selectedById.get(id);
+    if (unavailableIds.includes(id)) return [];
+    const experiment = (compare ? undefined : pageExperiments.get(id)) ?? selectedById.get(id);
     return experiment ? [experiment] : [];
   });
-  const selectedIds = new Set(selected.map((experiment) => experiment.id));
-  const pageNotes = data.linked_notes ?? data.notes;
+  const selectedIds = new Set(selection);
+  const selectionMissing = selection.some((id) => unavailableIds.includes(id))
+    || (selectionReady && selected.length < selection.length);
   const comparing = compare && selectionReady && selected.length >= 2;
   const candidates = compare ? comparing ? selected : [] : data.experiments;
+  const pairs = pair ? [pair] : qualityComparisons;
   const visible = candidates.filter((item) => item.filename.toLocaleLowerCase('ru-RU').includes(query.trim().toLocaleLowerCase('ru-RU'))
-    && (!mode || mode === item.mode) && (!status || status === item.status)
+    && (!mode || mode === item.mode) && (!status || status === item.status) && (!pair || item.quality[pair] !== undefined)
+    && (!metric || pairs.some((selectedPair) => item.quality[selectedPair]?.[metric]?.status === 'success'))
     && (!matrix || [item.selected_matrix, item.applied_matrix].some((size) => size === Number(matrix))));
-  if (sort === 'old') visible.reverse();
+  if (sort === 'new') visible.sort((a, b) => b.created_at.localeCompare(a.created_at) || b.id.localeCompare(a.id));
+  if (sort === 'old') visible.sort((a, b) => a.created_at.localeCompare(b.created_at) || a.id.localeCompare(b.id));
   if (sort === 'name') visible.sort((a, b) => a.filename.localeCompare(b.filename, 'ru'));
   if (sort === 'matrix') visible.sort((a, b) => (b.applied_matrix ?? -1) - (a.applied_matrix ?? -1));
   if (sort === 'PESQ' || sort === 'ViSQOL' || sort === 'ViSQOL_LATTICE') {
@@ -94,17 +183,45 @@ export function AccountExperiments({ data, table, updating = false, onDelete }: 
     };
     visible.sort((a, b) => rating(b) - rating(a));
   }
-  const selectedCount = visible.filter((item) => selectedIds.has(item.id)).length;
-  const rows = table ? resultRows(visible, comparing ? [...pageNotes, ...otherPages.flatMap((page) => page.linked_notes ?? page.notes)] : pageNotes,
-    pair ? [pair] : qualityComparisons) : [];
-  const selectionMissing = selectionReady && selected.length < selection.length;
-  const exportRows = selectedCount ? rows.filter((row) => selectedIds.has(row.id)) : selectionMissing ? [] : rows;
+  const canExport = selectionReady && !selectionMissing && selection.length > 0;
 
-  if (!data.experiments.length && !compare) return <p>История пока пуста. <a href="/process">Перейти к обработке</a></p>;
+  async function exportCurrent(format: 'csv' | 'md') {
+    setExportError('');
+    const exportIds = selection;
+    try {
+      const pages = await readExperimentSelection(exportIds);
+      const experiments = new Map(pages.flatMap((page) => page.experiments).map((item) => [item.id, item]));
+      const unavailable = exportIds.filter((id) => !experiments.has(id));
+      if (unavailable.length) {
+        setUnavailableIds((current) => [...new Set([...current, ...unavailable])]);
+        throw new Error('Экспорт не выполнен. Некоторые эксперименты удалены или недоступны.');
+      }
+      const notes = (await Promise.all(pages.map(async (page) => page.linked_notes_truncated
+        ? (await Promise.all(page.experiments.map((item) => allNotes(item.id)))).flat()
+        : page.linked_notes ?? page.notes))).flat();
+      return exportResults(resultRows(exportIds.map((id) => experiments.get(id)!), notes), format);
+    } catch (failure) {
+      setExportError(failure instanceof Error ? failure.message : 'Не удалось подготовить экспорт.');
+      setRevision((value) => value + 1);
+      throw failure;
+    }
+  }
+
+  async function remove(id: string) {
+    if (!await onDelete(id)) return;
+    setSelection((items) => items.filter((item) => item !== id));
+    setUnavailableIds((items) => items.filter((item) => item !== id));
+    setExpanded((items) => items.filter((item) => item !== id));
+    if (selection.filter((item) => item !== id).length < 2) setCompare(false);
+    setDeleting(undefined);
+  }
+
+  const emptyHistory = !data.experiments.length && !compare && !selection.length && !updating;
+
   return <div className="account-stack">
-    <p className="small-note">Фильтры применяются к текущей странице или выбранным экспериментам в режиме сравнения.</p>
-    {table && (data.linked_notes_truncated || (comparing && otherPages.some((page) => page.linked_notes_truncated))) ? <p className="small-note">В таблице показаны последние заметки к экспериментам страницы. Все заметки доступны в разделе «Заметки» и в JSON-выгрузке.</p> : null}
-    <div className="account-filters">
+    {emptyHistory ? <p>История пока пуста. <a href="/process">Перейти к обработке</a></p>
+      : <p className="small-note">Фильтры и сортировка применяются к текущей странице или выбранным экспериментам в режиме сравнения.</p>}
+    {!emptyHistory ? <div className="account-filters">
       <label>Название записи<input type="search" value={query} onChange={(event) => setQuery(event.target.value)} /></label>
       <label>Режим<select value={mode} onChange={(event) => setMode(event.target.value)}>
         <option value="">Все режимы</option>{Object.entries(modeLabels).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
@@ -118,57 +235,87 @@ export function AccountExperiments({ data, table, updating = false, onDelete }: 
       <label>Сортировка<select value={sort} onChange={(event) => setSort(event.target.value as typeof sort)}>
         <option value="new">Сначала новые</option><option value="old">Сначала старые</option>
         <option value="name">По названию</option><option value="matrix">По применённой матрице</option>
-        {table ? <>
-          <option value="PESQ">По PESQ</option><option value="ViSQOL">По ViSQOL</option>
-          <option value="ViSQOL_LATTICE">По ViSQOL с решёткой</option>
-        </> : null}
+        {qualityMetrics.map((metric) => <option key={metric} value={metric}>По {metricLabels[metric]}</option>)}
       </select></label>
-      {table ? <label>Пара сравнения<select value={pair} onChange={(event) => setPair(event.target.value as typeof pair)}>
+      <label>Пара сравнения<select value={pair} onChange={(event) => setPair(event.target.value as typeof pair)}>
         <option value="">Все пары</option>{qualityComparisons.map((key) => <option key={key} value={key}>{pairLabels[key]}</option>)}
-      </select></label> : null}
-    </div>
-    {table && !pair && (sort === 'PESQ' || sort === 'ViSQOL' || sort === 'ViSQOL_LATTICE')
-      ? <p className="small-note">Оценки отсортированы по паре «Оригинал — маскированная».</p> : null}
-    {table ? <div className="account-actions">
-      <button className="button secondary" disabled={!compare && (!selectionReady || selected.length < 2)} onClick={() => setCompare(!compare)}>
-        {compare ? 'Показать все эксперименты' : 'Сравнить выбранные'}
-      </button>
-      {selection.length ? <button className="text-button" onClick={() => { setSelection([]); setCompare(false); }}>Сбросить выбор</button> : null}
+      </select></label>
+      <label>Рассчитанная метрика<select value={metric} onChange={(event) => setMetric(event.target.value as typeof metric)}>
+        <option value="">Любая метрика</option>{qualityMetrics.map((key) => <option key={key} value={key}>{metricLabels[key]}</option>)}
+      </select></label>
+    </div> : null}
+    {!emptyHistory && !pair && qualityMetrics.some((metric) => metric === sort)
+      ? <p className="small-note">Оценки отсортированы по паре «{pairLabels.masked}».</p> : null}
+    <div className="account-actions">
+      <button className="button secondary" disabled={!compare && (!selectionReady || selected.length < 2)} onClick={() => {
+        if (!compare) setRevision((value) => value + 1);
+        setCompare(!compare);
+      }}>{compare ? 'Показать все эксперименты' : 'Сравнить выбранные'}</button>
+      {selection.length ? <button className="text-button" onClick={() => { setSelection([]); setUnavailableIds([]); setCompare(false); setExportError(''); }}>Сбросить выбор</button> : null}
       <SaveFileButton label="Экспорт CSV" filename="audiomask-experiments.csv" extension=".csv" showLabel
-        content={selectionReady && exportRows.length ? () => exportResults(exportRows, 'csv') : undefined} />
+        content={canExport ? () => exportCurrent('csv') : undefined} />
       <SaveFileButton label="Экспорт Markdown" filename="audiomask-experiments.md" extension=".md" showLabel
-        content={selectionReady && exportRows.length ? () => exportResults(exportRows, 'md') : undefined} />
-      <span role="status">{`Выбрано в таблице: ${selected.length}`}</span>
-      {offPageKey && !selectionReady ? <p role="status">{verification && !verification.results
+        content={canExport ? () => exportCurrent('md') : undefined} />
+      <span role="status">{`Выбрано экспериментов: ${selection.length}`}</span>
+      {verificationKey && !selectionReady ? <p role="status">{verification && !verification.results
         ? 'Не удалось обновить выбранные эксперименты. Сбросьте выбор или обновите историю.'
         : 'Обновляем выбранные эксперименты…'}</p> : null}
       {selectionMissing ? <p role="status">Некоторые выбранные эксперименты удалены или недоступны.</p> : null}
-    </div> : null}
-    {!visible.length ? <p role="status">По заданным параметрам ничего не найдено.</p> : table
-      ? <div className="account-table-wrap" role="region" aria-label="Таблица результатов экспериментов" tabIndex={0}>
-        <table className="account-table">
-          <thead><tr><th scope="col">Выбор</th>{resultColumns.map((column) => <th key={column} scope="col">{column}</th>)}</tr></thead>
-          <tbody>{rows.map(({ id, pair: rowPair, cells }, index) =>
-            <tr key={id + rowPair}>
-              <td>{!index || rows[index - 1].id !== id ? <input type="checkbox"
-                aria-label={`Выбрать эксперимент ${cells[0]} от ${cells[1]}`} checked={selectedIds.has(id)}
+    </div>
+    {selection.length ? <p className="small-note">В экспорт выбранных экспериментов входят все пары, транскрипции и связанные заметки.</p> : null}
+    {exportError ? <p role="alert" className="message error">{exportError}</p> : null}
+    {!emptyHistory && !visible.length && selectionReady && !selectionMissing ? <p role="status">По заданным параметрам ничего не найдено.</p> : null}
+    {visible.length ? <div className="account-table-wrap" role="region" aria-label="История экспериментов" tabIndex={0}>
+      <table className="account-table experiment-table" aria-label="История экспериментов">
+        <thead><tr>{['Выбор', 'Запись', 'Дата эксперимента', 'Режим', 'Применённая матрица', 'Результаты', 'Действия'].map((column) =>
+          <th key={column} scope="col">{column}</th>)}</tr></thead>
+        <tbody>{visible.map((experiment) => {
+          const { id, filename } = experiment;
+          const open = expanded.includes(id);
+          const isDeleting = deleting === id;
+          const source = compare ? checkedPages.find((page) => page.experiments.some((item) => item.id === id)) : data;
+          const notes = (source?.linked_notes ?? source?.notes ?? []).filter((note) => note.experiment_id === id);
+          return <Fragment key={id}>
+            <tr>
+              <td><input type="checkbox" aria-label={`Выбрать эксперимент ${filename} от ${dateLabel(experiment.created_at)}`}
+                checked={selectedIds.has(id)} disabled={updating}
                 onChange={(event) => {
                   const checked = event.target.checked;
                   setSelection((items) => checked ? [...items, id] : items.filter((item) => item !== id));
-                }} /> : null}</td>
-              {cells.map((cell, column) => column === 0 ? <th key={column} scope="row">{cell}</th> : <td key={column}>{cell}</td>)}
-            </tr>)}</tbody>
-        </table>
-      </div> : visible.map((experiment) => <div key={experiment.id}>
-        <ExperimentDetails experiment={experiment} remove={() => setDeleting(experiment.id)} />
-        {deleting === experiment.id ? <div className="account-actions" role="group" aria-label="Подтверждение удаления">
-          <span>Удалить эксперимент «{experiment.filename}»? Его заметки останутся самостоятельными.</span>
-          <button className="button secondary account-delete" onClick={() => { onDelete(experiment.id); setDeleting(undefined); }}>Подтвердить удаление</button>
-          <button className="text-button" onClick={() => setDeleting(undefined)}>Отмена</button>
-        </div> : null}
-      </div>)}
+                  if (!checked) {
+                    setUnavailableIds((items) => items.filter((item) => item !== id));
+                    if (compare && selection.length <= 2) setCompare(false);
+                  }
+                  setExportError('');
+                }} /></td>
+              <th scope="row">{filename}</th>
+              <td>{dateLabel(experiment.created_at)}</td>
+              <td>{experiment.mode ? modeLabels[experiment.mode] : emptyCell}</td>
+              <td>{experiment.applied_matrix ?? emptyCell}</td>
+              <td>{statusLabels[experiment.status]}<br />{resultSummary(experiment)}</td>
+              <td><div className="account-actions">
+                <button type="button" className="account-disclosure" aria-expanded={open} aria-controls={open ? `experiment-${id}` : undefined}
+                  aria-label={`${open ? 'Свернуть' : 'Раскрыть'} эксперимент ${filename}`}
+                  onClick={() => setExpanded((items) => open ? items.filter((item) => item !== id) : [...items, id])} />
+                <button type="button" className="text-button account-delete" aria-label={`Удалить эксперимент ${filename}`}
+                  disabled={updating} onClick={() => setDeleting(id)}>Удалить</button>
+              </div></td>
+            </tr>
+            {open || isDeleting ? <tr className="experiment-detail-row"><td colSpan={7}>
+              {isDeleting ? <div className="account-actions" role="group" aria-label="Подтверждение удаления">
+                <span>Удалить эксперимент «{filename}»? Его заметки останутся самостоятельными.</span>
+                <button className="button secondary account-delete" disabled={updating} onClick={() => void remove(id)}>Подтвердить удаление</button>
+                <button className="text-button" onClick={() => setDeleting(undefined)}>Отмена</button>
+              </div> : null}
+              {open ? <section className="account-stack experiment-expanded" id={`experiment-${id}`} aria-label={`Результаты: ${filename}`}>
+                <ExperimentResults experiment={experiment} updating={updating} />
+                {!updating ? <LinkedNotes id={id} notes={notes} truncated={Boolean(source?.linked_notes_truncated)} /> : null}
+              </section> : null}
+            </td></tr> : null}
+          </Fragment>;
+        })}</tbody>
+      </table>
+    </div> : null}
+    {comparing && visible.length >= 2 ? <Comparison experiments={visible} pairs={pairs} /> : null}
   </div>;
 }
-
-
-

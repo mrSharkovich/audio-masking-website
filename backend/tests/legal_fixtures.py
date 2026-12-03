@@ -1,6 +1,7 @@
 """Issue genuine confirmations for existing audio regression scenarios."""
 from fastapi.testclient import TestClient
 
+from app.account import COOKIE
 from app.legal import AUDIO_PATHS
 
 
@@ -21,11 +22,27 @@ def audio_choice(client, operation, approval=None):
     })
 
 
+def grant_account_audio(client):
+    return client.post(LEGAL + "audio/consent", json=choices(client, consent="audio-consent", materials="audio-policy"))
+
+
+def account_audio_token(client, operation):
+    return client.post(LEGAL + "audio/token", json={"operation": operation})
+
+
 def audio_headers(client, path):
     operation = next(key for key, value in AUDIO_PATHS.items() if value == path)
-    approval = audio_choice(client, "approval")
-    assert approval.status_code == 201, approval.text
-    response = audio_choice(client, operation, approval.json()["token"])
+    if client.cookies.get(COOKIE):
+        status = client.get(LEGAL + "audio/consent")
+        assert status.status_code == 200, status.text
+        if status.json()["status"] != "active":
+            granted = grant_account_audio(client)
+            assert granted.status_code == 200, granted.text
+        response = account_audio_token(client, operation)
+    else:
+        approval = audio_choice(client, "approval")
+        assert approval.status_code == 201, approval.text
+        response = audio_choice(client, operation, approval.json()["token"])
     assert response.status_code == 201, response.text
     return {**REQUEST, "X-AudioMask-Audio-Confirmation": response.json()["token"]}
 

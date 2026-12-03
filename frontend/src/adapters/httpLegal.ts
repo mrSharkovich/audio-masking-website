@@ -18,6 +18,15 @@ export interface LegalDocument {
   text: string;
 }
 
+export interface ConsentStatus {
+  status: 'active' | 'missing' | 'withdrawn' | 'expired' | 'outdated';
+  at: string | null;
+  expires?: number | null;
+  grant_id?: string;
+  account_documents_current?: boolean;
+  history?: { event_id: string; action: 'withdrawn' | 'consented'; version: number; created_at: string }[];
+}
+
 export type AudioOperation = 'masking' | 'quality' | 'asr';
 export type AudioAuthorization = (operation: AudioOperation, signal: AbortSignal) => Promise<Record<string, string>>;
 
@@ -37,15 +46,15 @@ export function documentChoice(documents: LegalDocument[], id: DocumentId, confi
 
 async function requestAudioToken(documents: LegalDocument[], operation: AudioOperation | 'approval', approval?: string, signal?: AbortSignal) {
   try {
-    const { token } = await accountRequest<{ token: string }>('legal/audio', 'POST', {
+    const confirmation = await accountRequest<{ token: string; expires?: number }>('legal/audio', 'POST', {
       consent: documentChoice(documents, 'audio-consent', true),
       materials: documentChoice(documents, 'audio-policy', true),
       operation,
       approval,
     }, signal);
     signal?.throwIfAborted();
-    if (!token) throw new Error('Сервер не выдал подтверждение обработки аудио.');
-    return token;
+    if (!confirmation.token) throw new Error('Сервер не выдал подтверждение обработки аудио.');
+    return confirmation;
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Не удалось подтвердить обработку аудио.';
     throw new AudioConfirmationError(message,
@@ -53,11 +62,41 @@ async function requestAudioToken(documents: LegalDocument[], operation: AudioOpe
   }
 }
 
+export function readAudioConsent(signal: AbortSignal) {
+  return accountRequest<ConsentStatus>('legal/audio/consent', 'GET', undefined, signal);
+}
+
+export function grantAudioConsent(documents: LegalDocument[]) {
+  return accountRequest<ConsentStatus>('legal/audio/consent', 'POST', {
+    consent: documentChoice(documents, 'audio-consent', true),
+    materials: documentChoice(documents, 'audio-policy', true),
+  });
+}
+
+export async function issueAccountAudioConfirmation(operation: AudioOperation, signal: AbortSignal) {
+  try {
+    const { token } = await accountRequest<{ token: string }>('legal/audio/token', 'POST', { operation }, signal);
+    signal.throwIfAborted();
+    if (!token) throw new Error('Сервер не выдал разрешение на обработку аудио.');
+    return { 'X-AudioMask-Audio-Confirmation': token };
+  } catch (failure) {
+    throw new AudioConfirmationError(failure instanceof Error ? failure.message : 'Не удалось получить разрешение.',
+      failure instanceof AccountRequestError && (failure.status === 401 || failure.status === 409));
+  }
+}
+
 export function approveAudio(documents: LegalDocument[]) {
   return requestAudioToken(documents, 'approval');
 }
 
+export async function readGuestAudioApproval(token: string, signal: AbortSignal) {
+  const { active } = await accountRequest<{ active: boolean }>(
+    'legal/audio/status', 'GET', undefined, signal, { 'X-AudioMask-Audio-Confirmation': token },
+  );
+  return active === true;
+}
+
 export async function issueAudioConfirmation(documents: LegalDocument[], approval: string, operation: AudioOperation, signal: AbortSignal) {
-  const token = await requestAudioToken(documents, operation, approval, signal);
+  const { token } = await requestAudioToken(documents, operation, approval, signal);
   return { 'X-AudioMask-Audio-Confirmation': token };
 }

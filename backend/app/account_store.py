@@ -103,15 +103,29 @@ ALTER TABLE users ADD COLUMN transcript_generation INTEGER NOT NULL DEFAULT 0;
 """
 
 
+ACCOUNT_AUDIO_SCHEMA = """
+CREATE TABLE account_audio_consents (
+    consent_event TEXT PRIMARY KEY NOT NULL REFERENCES consent_events(event_id) ON DELETE CASCADE,
+    materials_event TEXT UNIQUE NOT NULL REFERENCES consent_events(event_id) ON DELETE CASCADE,
+    expires INTEGER NOT NULL
+);
+"""
+
+
+def normalize_email(value: str) -> str:
+    return value.strip().lower()
+
+
 def migrate(db):
-    if db.execute("PRAGMA user_version").fetchone()[0] == 5:
+    db.create_function("normalize_email", 1, normalize_email, deterministic=True)
+    if db.execute("PRAGMA user_version").fetchone()[0] == 7:
         return
     with db:
         db.execute("BEGIN IMMEDIATE")
         version = db.execute("PRAGMA user_version").fetchone()[0]
-        if version == 5:
+        if version == 7:
             return
-        if version not in (0, 1, 2, 3, 4):
+        if version not in (0, 1, 2, 3, 4, 5, 6):
             raise sqlite3.DatabaseError("Unsupported account database schema")
         for schema in (SCHEMA, LEGAL_SCHEMA, PRIVACY_SCHEMA, INTEGRITY_SCHEMA, TRANSCRIPT_GENERATION_SCHEMA)[version:]:
             for statement in schema.split(";"):
@@ -125,7 +139,16 @@ def migrate(db):
                 """)
         if db.execute("PRAGMA foreign_key_check").fetchone():
             raise sqlite3.IntegrityError("Account database contains invalid foreign keys")
-        db.execute("PRAGMA user_version = 5")
+        if version < 6:
+            duplicate = db.execute("""
+                SELECT 1 FROM users
+                GROUP BY normalize_email(email) HAVING count(*) > 1 LIMIT 1
+            """).fetchone()
+            if duplicate:
+                raise sqlite3.DatabaseError("Account database contains duplicate normalized emails")
+            db.execute("CREATE UNIQUE INDEX users_normalized_email ON users(normalize_email(email))")
+        db.execute(ACCOUNT_AUDIO_SCHEMA)
+        db.execute("PRAGMA user_version = 7")
 
 
 def now():
@@ -300,6 +323,16 @@ class AccountStore:
             if len(attached) > limit:
                 result["linked_notes_truncated"] = True
         return result
+
+    @staticmethod
+    def experiment_notes(db, user, experiment_id, offset, limit):
+        if not db.execute("SELECT 1 FROM experiments WHERE user_id = ? AND id = ?", (user, experiment_id)).fetchone():
+            return None
+        return [dict(row) for row in db.execute("""
+            SELECT id, experiment_id, text, created_at, updated_at FROM notes
+            WHERE user_id = ? AND experiment_id = ?
+            ORDER BY updated_at DESC, id DESC LIMIT ? OFFSET ?
+        """, (user, experiment_id, limit + 1, offset))]
 
     def delete_experiment(self, user, experiment_id, *, db=None):
         with (self.connect() if db is None else nullcontext(db)) as db:

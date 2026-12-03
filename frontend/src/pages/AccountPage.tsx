@@ -1,6 +1,7 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useState, type Dispatch, type FormEvent, type SetStateAction } from 'react';
 import { accountRequest, AccountRequestError, type AccountNote, type AccountUser, type Dashboard, type Experiment } from '../adapters/httpAccount';
 import { AccountPrivacy } from './AccountPrivacy';
+import { AccountSecurity } from './AccountSecurity';
 import { AccountExperiments, ExperimentDetails } from './AccountExperiments';
 import { dateLabel } from './accountResults';
 import { documentChoice, type DocumentId, type LegalDocument } from '../adapters/httpLegal';
@@ -13,14 +14,14 @@ function accountChoices(documents: LegalDocument[], form: FormData) {
   };
 }
 
-const sections = ['Обзор', 'История обработок', 'Таблица результатов', 'Заметки', 'Настройки профиля', 'Конфиденциальность и безопасность'] as const;
+const sections = ['Обзор', 'История экспериментов', 'Заметки', 'Настройки профиля', 'Конфиденциальность'] as const;
 const pageSize = 20;
 const message = (error: unknown) => error instanceof Error ? error.message : 'Не удалось выполнить запрос.';
 
 export function AccountPage({ user, sessionError, onUser, retry }: {
   user: AccountUser | null | undefined;
   sessionError: string;
-  onUser: (user: AccountUser | null) => void;
+  onUser: Dispatch<SetStateAction<AccountUser | null | undefined>>;
   retry: () => void;
 }) {
   return <section className="workspace-section account-page" aria-labelledby="account-heading">
@@ -47,6 +48,10 @@ function AccountAccess({ onUser }: { onUser: (value: AccountUser) => void }) {
     if (loading) return;
     const form = new FormData(event.currentTarget);
     const credentials = { email: form.get('email'), password: form.get('password') };
+    if (register && credentials.password !== form.get('repeatPassword')) {
+      setError('Пароли не совпадают.');
+      return;
+    }
     setLoading(true);
     setError('');
     try {
@@ -70,6 +75,7 @@ function AccountAccess({ onUser }: { onUser: (value: AccountUser) => void }) {
       <label>Пароль<input name="password" type="password" autoComplete={register ? 'new-password' : 'current-password'}
         minLength={register ? 12 : 1} maxLength={256} required /></label>
       {register ? <>
+        <label>Повторите пароль<input name="repeatPassword" type="password" autoComplete="new-password" minLength={12} maxLength={256} required /></label>
         <p className="small-note">Пароль от 12 символов.</p>
         {!documents.length ? <LegalLoadStatus failed={failed} retry={retry} /> : null}
         <AccountChoiceFields documents={documents} />
@@ -85,7 +91,7 @@ function AccountAccess({ onUser }: { onUser: (value: AccountUser) => void }) {
   </div>;
 }
 
-function AccountWorkspace({ user, onUser }: { user: AccountUser; onUser: (value: AccountUser | null) => void }) {
+function AccountWorkspace({ user, onUser }: { user: AccountUser; onUser: Dispatch<SetStateAction<AccountUser | null | undefined>> }) {
   const [section, setSection] = useState<typeof sections[number]>('Обзор');
   const [data, setData] = useState<Dashboard>();
   const [attempt, setAttempt] = useState(0);
@@ -97,44 +103,53 @@ function AccountWorkspace({ user, onUser }: { user: AccountUser; onUser: (value:
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
 
-  const table = section === 'Таблица результатов';
+  const history = section === 'История экспериментов';
   const overview = section === 'Обзор';
+  const params = new URLSearchParams();
+  if (offset) params.set('offset', String(offset));
+  if (notesOffset) params.set('notes_offset', String(notesOffset));
+  if (history) params.set('linked_notes', 'true');
+  if (overview) params.set('summary', 'true');
+  const path = params.size ? `dashboard?${params}` : 'dashboard';
+  const [loadedPath, setLoadedPath] = useState('');
+  const loading = pageLoading || (!loadError && path !== loadedPath);
+
   useEffect(() => {
     const controller = new AbortController();
-    const params = new URLSearchParams();
-    if (offset) params.set('offset', String(offset));
-    if (notesOffset) params.set('notes_offset', String(notesOffset));
-    if (table) params.set('linked_notes', 'true');
-    if (overview) params.set('summary', 'true');
-    const path = params.size ? `dashboard?${params}` : 'dashboard';
     setPageLoading(true);
     void accountRequest<Dashboard>(path, 'GET', undefined, controller.signal).then((dashboard) => {
-      if (!controller.signal.aborted) { setData(dashboard); setLoadError(''); }
+      if (controller.signal.aborted) return;
+      if (history && offset > 0 && !dashboard.experiments.length) {
+        setOffset(Math.max(0, offset - pageSize));
+        return;
+      }
+      setData(dashboard);
+      setLoadedPath(path);
+      setLoadError('');
     }).catch((failure) => {
       if (controller.signal.aborted) return;
       if (failure instanceof AccountRequestError && failure.status === 401) onUser(null);
       else setLoadError(message(failure));
     }).finally(() => { if (!controller.signal.aborted) setPageLoading(false); });
     return () => controller.abort();
-  }, [attempt, onUser, offset, notesOffset, table, overview]);
+  }, [attempt, history, offset, onUser, path]);
 
   async function mutate(path: string, method: string, body?: object) {
-    if (busy || (pageLoading && path !== 'logout' && path !== 'profile')) return false;
+    if (busy || ((loading || loadError) && path !== 'profile')) return false;
     setBusy(true);
     setActionError('');
     setNotice('');
     try {
       if (path === 'profile') {
-        onUser(await accountRequest<AccountUser>(path, method, body));
+        const updated = await accountRequest<AccountUser>(path, method, body);
+        onUser((current) => current === user ? updated : current);
       } else {
         await accountRequest(path, method, body);
-        if (path === 'logout') onUser(null);
-        else {
-          setLoadError('');
-          if (method === 'DELETE' && path.startsWith('experiments/') && data?.experiments.length === 1) setOffset(Math.max(0, offset - pageSize));
-          if (method === 'DELETE' && path.startsWith('notes/') && data?.notes.length === 1) setNotesOffset(Math.max(0, notesOffset - pageSize));
-          setAttempt((value) => value + 1);
-        }
+        setLoadError('');
+        if (method === 'DELETE' && path.startsWith('experiments/') && data?.experiments.length === 1) setOffset(Math.max(0, offset - pageSize));
+        if (method === 'DELETE' && path.startsWith('notes/') && data?.notes.length === 1) setNotesOffset(Math.max(0, notesOffset - pageSize));
+        setPageLoading(true);
+        setAttempt((value) => value + 1);
       }
       setNotice(method === 'DELETE' ? 'Запись удалена.' : 'Изменения сохранены.');
       return true;
@@ -149,13 +164,12 @@ function AccountWorkspace({ user, onUser }: { user: AccountUser; onUser: (value:
   const page = notesPage ? notesOffset : offset;
   const next = notesPage ? data?.next_notes_offset : data?.next_offset;
   const setPage = notesPage ? setNotesOffset : setOffset;
-  const paged = notesPage || section === 'История обработок' || section === 'Таблица результатов';
+  const paged = notesPage || history;
+  const retryResults = () => { setLoadError(''); setPageLoading(true); setAttempt((value) => value + 1); };
 
   return <div className="studio-frame">
-    <div className="studio-topline"><span>{user.name}</span>
-      <button className="text-button" disabled={busy} onClick={() => void mutate('logout', 'POST')}>Выйти</button>
-    </div>
-    {section !== 'Конфиденциальность и безопасность' ? <AccountDocumentUpdate /> : null}
+    <div className="studio-topline"><span>{user.name}</span></div>
+    {section !== 'Конфиденциальность' ? <AccountDocumentUpdate /> : null}
     <nav className="account-sections" aria-label="Разделы личного кабинета">
       {sections.map((label) => <button type="button" key={label} className={`button ${section === label ? 'primary' : 'secondary'}`}
         aria-pressed={section === label} onClick={() => { setSection(label); if (label === 'Обзор') setOffset(0); setNotice(''); setActionError(''); }}>{label}</button>)}
@@ -164,28 +178,36 @@ function AccountWorkspace({ user, onUser }: { user: AccountUser; onUser: (value:
       <h2>{section}</h2>
       {actionError ? <p className="message error" role="alert">{actionError}</p> : null}
       {notice ? <p role="status">{notice}</p> : null}
-      {section === 'Конфиденциальность и безопасность' ? <AccountPrivacy onDeleted={() => onUser(null)}
-        onChanged={() => setAttempt((value) => value + 1)} /> : section === 'Настройки профиля' ? <form className="account-stack account-access" onSubmit={(event) => {
-        event.preventDefault();
-        void mutate('profile', 'PATCH', Object.fromEntries(new FormData(event.currentTarget)));
-      }}>
-        <label>Имя пользователя<input key={user.name} name="name" defaultValue={user.name} maxLength={80} required /></label>
-        <label>Электронная почта<input value={user.email} readOnly /></label>
-        <button className="button primary" disabled={busy}>Сохранить профиль</button>
-      </form> : loadError ? <>
-        <p className="message error" role="alert">{loadError}</p>
-        <button className="button secondary" onClick={() => { setLoadError(''); setAttempt((value) => value + 1); }}>Повторить</button>
-      </> : !data ? <p role="status">Загружаем результаты…</p> : section === 'Обзор' ? <Overview experiments={data.experiments} summary={data.summary} />
-        : section === 'Заметки' ? <Notes notes={data.notes} experiments={data.experiments} busy={busy || pageLoading} mutate={mutate}
-          previousExperiments={offset > 0 ? () => setOffset(Math.max(0, offset - pageSize)) : undefined}
-          nextExperiments={data.next_offset !== undefined ? () => setOffset(data.next_offset ?? offset) : undefined} />
-          : <AccountExperiments key={section} data={data} table={table} updating={busy || pageLoading}
-            onDelete={(id) => void mutate(`experiments/${id}`, 'DELETE')} />}
-      {paged && data && pageLoading ? <p role="status">Загружаем страницу…</p> : null}
+      {section === 'Конфиденциальность' ? <AccountPrivacy onDeleted={() => onUser(null)}
+        onChanged={() => setAttempt((value) => value + 1)} /> : section === 'Настройки профиля' ? <>
+        <form className="account-note account-stack account-access" onSubmit={(event) => {
+          event.preventDefault();
+          void mutate('profile', 'PATCH', Object.fromEntries(new FormData(event.currentTarget)));
+        }}>
+          <h3>Основные данные профиля</h3>
+          <label>Имя пользователя<input key={user.name} name="name" defaultValue={user.name} maxLength={80} required /></label>
+          <label>Электронная почта<input value={user.email} readOnly /></label>
+          <button className="button primary" disabled={busy}>Сохранить профиль</button>
+        </form>
+        <AccountSecurity onSessionEnd={() => onUser((current) => current?.id === user.id ? null : current)} />
+      </> : <>
+        {loadError ? <>
+          <p className="message error" role="alert">{loadError}</p>
+          <button className="button secondary" onClick={retryResults}>Повторить</button>
+        </> : null}
+        {history && data ? <AccountExperiments data={data} updating={busy || loading || Boolean(loadError)}
+          onDelete={(id) => mutate(`experiments/${id}`, 'DELETE')} />
+          : loadError ? null : !data ? <p role="status">Загружаем результаты…</p>
+            : overview ? <Overview experiments={data.experiments} summary={data.summary} />
+              : <Notes notes={data.notes} experiments={data.experiments} busy={busy || loading} mutate={mutate}
+                previousExperiments={offset > 0 ? () => setOffset(Math.max(0, offset - pageSize)) : undefined}
+                nextExperiments={data.next_offset !== undefined ? () => setOffset(data.next_offset ?? offset) : undefined} />}
+      </>}
+      {paged && data && loading ? <p role="status">Загружаем страницу…</p> : null}
       {paged && !loadError && (page > 0 || next !== undefined) ? <nav className="account-actions" aria-label="Страницы результатов">
-        <button className="button secondary" disabled={!page || busy || pageLoading} onClick={() => setPage(Math.max(0, page - pageSize))}>Назад</button>
+        <button className="button secondary" disabled={!page || busy || loading} onClick={() => setPage(Math.max(0, page - pageSize))}>Назад</button>
         <span>Страница {Math.floor(page / pageSize) + 1}</span>
-        <button className="button secondary" disabled={next === undefined || busy || pageLoading} onClick={() => setPage(next ?? page)}>Далее</button>
+        <button className="button secondary" disabled={next === undefined || busy || loading} onClick={() => setPage(next ?? page)}>Далее</button>
       </nav> : null}
     </div>
   </div>;

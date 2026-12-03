@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useLayoutEffect, useRef, useState } from 'react';
 
 type SavePicker = (options: {
   suggestedName: string;
@@ -17,28 +17,41 @@ interface Props {
   extension: '.md' | '.txt' | '.csv';
   showLabel?: boolean;
   disabled?: boolean;
-  content?: () => string;
+  cancelOnUnmount?: boolean;
+  content?: () => string | Promise<string>;
 }
 
-export function SaveFileButton({ label, filename, extension, disabled, content, showLabel }: Props) {
+export function SaveFileButton({ label, filename, extension, disabled, content, showLabel, cancelOnUnmount }: Props) {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState(false);
+  const lifecycle = useRef<AbortController | null>(null);
+  useLayoutEffect(() => {
+    if (!cancelOnUnmount) return;
+    const controller = new AbortController();
+    lifecycle.current = controller;
+    return () => { controller.abort(); lifecycle.current = null; };
+  }, [cancelOnUnmount]);
 
   async function save() {
     if (!content) return;
+    const signal = lifecycle.current?.signal;
     setSaving(true);
     setError(false);
     const mime = extension === '.md' ? 'text/markdown' : extension === '.csv' ? 'text/csv' : 'text/plain';
     const picker = (window as Window & { showSaveFilePicker?: SavePicker }).showSaveFilePicker;
     try {
-      const data = new Blob([content()], { type: `${mime};charset=utf-8` });
+      const contentValue = content();
       if (typeof picker === 'function') {
-        const handle = await picker.call(window, { suggestedName: filename,
+        const [handle, value] = await Promise.all([picker.call(window, { suggestedName: filename,
           types: [{ description: extension === '.md' ? 'Markdown' : extension === '.csv' ? 'CSV' : 'Текстовый файл', accept: { [mime]: [extension] } }],
-        });
+        }), contentValue]);
+        signal?.throwIfAborted();
+        const data = new Blob([value], { type: `${mime};charset=utf-8` });
         const file = await handle.createWritable();
         try {
+          signal?.throwIfAborted();
           await file.write(data);
+          signal?.throwIfAborted();
           await file.close();
         } catch (failure) {
           await file.abort?.().catch(() => {});
@@ -46,6 +59,9 @@ export function SaveFileButton({ label, filename, extension, disabled, content, 
         }
         return;
       }
+      const value = typeof contentValue === 'string' ? contentValue : await contentValue;
+      signal?.throwIfAborted();
+      const data = new Blob([value], { type: `${mime};charset=utf-8` });
       const url = URL.createObjectURL(data);
       const link = document.createElement('a');
       link.href = url;
@@ -55,12 +71,19 @@ export function SaveFileButton({ label, filename, extension, disabled, content, 
         link.click();
       } finally {
         link.remove();
-        window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+        const timer = window.setTimeout(release, 1000);
+        function release() {
+          window.clearTimeout(timer);
+          URL.revokeObjectURL(url);
+          signal?.removeEventListener('abort', release);
+        }
+        if (signal?.aborted) release();
+        else signal?.addEventListener('abort', release, { once: true });
       }
     } catch (failure) {
-      if (!(failure instanceof DOMException && failure.name === 'AbortError')) setError(true);
+      if (!signal?.aborted && !(failure instanceof DOMException && failure.name === 'AbortError')) setError(true);
     } finally {
-      setSaving(false);
+      if (!signal?.aborted) setSaving(false);
     }
   }
 

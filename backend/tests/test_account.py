@@ -1,14 +1,19 @@
 from base64 import b64decode
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
+from threading import Barrier
 import unittest
 from unittest.mock import patch
 
 from legal_fixtures import ConfirmedAudioClient, choices
 
-from app.account import COOKIE
+from app.account import COOKIE, password_hash
+from app.account_store import (
+    AccountStore, INTEGRITY_SCHEMA, LEGAL_SCHEMA, PRIVACY_SCHEMA, SCHEMA, TRANSCRIPT_GENERATION_SCHEMA,
+)
 from app.config import Settings
 from app.main import create_app
 from test_api import RecordingAdapter, wav
@@ -87,6 +92,76 @@ class AccountTests(unittest.TestCase):
         with closing(sqlite3.connect(self.database)) as db, db:
             db.execute("UPDATE sessions SET expires = 0")
         self.assertEqual(self.client.get(API + "dashboard").status_code, 401)
+
+    def test_duplicate_email_variants_return_conflict(self):
+        registered = self.register(email="  Researcher@EXAMPLE.TEST\t")
+        self.assertEqual(registered.json()["email"], CREDENTIALS["email"])
+        confirmations = choices(self.client, consent="consent", terms="terms")
+        for email in (CREDENTIALS["email"], "RESEARCHER@example.test", "\t researcher@example.test "):
+            with self.subTest(email=email):
+                response = self.client.post(API + "register", json={**CREDENTIALS, **confirmations, "email": email})
+                self.assertEqual(response.status_code, 409)
+                self.assertEqual(response.json(), {"detail": "Эта электронная почта уже используется."})
+        with closing(sqlite3.connect(self.database)) as db:
+            self.assertEqual(db.execute("SELECT email FROM users").fetchall(), [(CREDENTIALS["email"],)])
+            self.assertEqual(db.execute("SELECT count(*) FROM sessions").fetchone()[0], 1)
+
+    def test_concurrent_registration_creates_one_account(self):
+        clients = [self.client, self.new_client()]
+        emails = ["  RESEARCHER@example.test ", CREDENTIALS["email"]]
+        confirmations = choices(self.client, consent="consent", terms="terms")
+        barrier = Barrier(2)
+
+        def register(index):
+            barrier.wait(timeout=5)
+            return clients[index].post(API + "register", json={**CREDENTIALS, **confirmations, "email": emails[index]})
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            responses = list(pool.map(register, range(2)))
+        self.assertEqual(sorted(response.status_code for response in responses), [201, 409])
+        with closing(sqlite3.connect(self.database)) as db:
+            self.assertEqual(db.execute("SELECT email FROM users").fetchall(), [(CREDENTIALS["email"],)])
+            self.assertEqual(db.execute("SELECT count(*) FROM sessions").fetchone()[0], 1)
+            self.assertEqual(db.execute("SELECT count(*) FROM consent_events").fetchone()[0], 2)
+
+    def create_v5_accounts(self, emails):
+        salt = bytes(16)
+        stored_hash = salt.hex() + ":" + password_hash(CREDENTIALS["password"], salt)
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.executescript(SCHEMA + LEGAL_SCHEMA + PRIVACY_SCHEMA + INTEGRITY_SCHEMA
+                             + TRANSCRIPT_GENERATION_SCHEMA + "PRAGMA user_version=5;")
+            db.executemany("INSERT INTO users(name,email,password_hash) VALUES (?,?,?)",
+                           [(CREDENTIALS["name"], email, stored_hash) for email in emails])
+
+    def test_v5_migration_preserves_email_and_enforces_normalized_uniqueness(self):
+        legacy_email = "\t Researcher@EXAMPLE.TEST "
+        self.create_v5_accounts([legacy_email, "other@example.test"])
+        with AccountStore(self.database).connect() as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 7)
+            self.assertEqual(db.execute("SELECT email FROM users WHERE id=1").fetchone()[0], legacy_email)
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute("INSERT INTO users(name,email,password_hash) VALUES ('Demo',?,'hash')",
+                           (CREDENTIALS["email"],))
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute("UPDATE users SET email=? WHERE id=2", (CREDENTIALS["email"],))
+            self.assertEqual(db.execute("SELECT email FROM users WHERE id=2").fetchone()[0], "other@example.test")
+        login = self.client.post(API + "login", json=CREDENTIALS)
+        self.assertEqual(login.status_code, 200, login.text)
+        self.assertEqual(login.json()["email"], legacy_email)
+
+    def test_v5_migration_rolls_back_for_normalized_duplicates(self):
+        emails = [" áccount@example.test ", "\tÁCCOUNT@EXAMPLE.TEST"]
+        self.create_v5_accounts(emails)
+        with self.assertRaisesRegex(sqlite3.DatabaseError, "duplicate normalized emails"):
+            with AccountStore(self.database).connect():
+                self.fail("Conflicting database was opened")
+        response = self.client.post(API + "login", json=CREDENTIALS)
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.json()["error"]["code"], "storage_unavailable")
+        with closing(sqlite3.connect(self.database)) as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 5)
+            self.assertEqual(db.execute("SELECT id,email FROM users ORDER BY id").fetchall(), list(enumerate(emails, 1)))
+            self.assertIsNone(db.execute("SELECT 1 FROM sqlite_master WHERE name='users_normalized_email'").fetchone())
 
     def test_guest_processing_and_failed_attempt(self):
         guest = self.mask()

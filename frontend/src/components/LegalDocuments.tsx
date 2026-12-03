@@ -24,9 +24,16 @@ export function useLegalDocuments(enabled = true) {
 export function LegalLinks({ ids, newTab = false }: { ids?: readonly DocumentId[]; newTab?: boolean }) {
   return <nav className="legal-links" aria-label="Документы AudioMask">
     {legalLinks.filter(({ id }) => !ids || ids.includes(id)).map(({ id, label }) =>
-      <a key={id} href={`/${id}`} target={newTab ? '_blank' : undefined} rel={newTab ? 'noopener' : undefined}
+      <a key={id} className="legal-link" href={`/${id}`} target={newTab ? '_blank' : undefined} rel={newTab ? 'noopener' : undefined}
         aria-label={newTab ? `${label} (новая вкладка)` : undefined}>{label}</a>)}
   </nav>;
+}
+
+export function AudioConsentGrant({ disabled, onGrant }: { disabled: boolean; onGrant: () => void }) {
+  return <div className="account-stack">
+    <p>Согласие действует 365 дней либо до отзыва или смены редакции. Для каждой записи вы подтверждаете обязанность соблюдать правила и иметь права и законные основания для обработки.</p>
+    <button type="button" className="button primary" disabled={disabled} onClick={onGrant}>Дать согласие на обработку аудиозаписей</button>
+  </div>;
 }
 
 export function LegalLoadStatus({ failed, retry }: { failed: boolean; retry: () => void }) {

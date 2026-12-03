@@ -1,7 +1,7 @@
 import { act, renderHook } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { useWorkspace } from './useWorkspace';
-import type { AudioResult, DemoSettings, MaskingOptions, OperationValue } from '../types/audio';
+import type { AudioResult, DemoSettings, MaskingCancellation, MaskingOptions, OperationValue } from '../types/audio';
 
 const settings: DemoSettings = { enabled: true, masking: 'success', quality: 'success', transcription: 'success' };
 const source = () => new File(['synthetic test input'], 'fixture.wav', { type: 'audio/wav' });
@@ -40,32 +40,60 @@ describe('workspace transitions', () => {
   });
   it('snapshots options and ignores a successful response from a cancelled request during a retry', async () => {
     const completions: ((value: OperationValue<AudioResult>) => void)[] = [];
-    const adapter = { run: vi.fn((_file: File, _outcome: string, _options?: MaskingOptions, _signal?: AbortSignal) =>
-      new Promise<OperationValue<AudioResult>>((resolve) => { completions.push(resolve); })) };
+    let confirmCancel!: (status: MaskingCancellation) => void;
+    const adapter = {
+      run: vi.fn((_file: File, _outcome: string, _options?: MaskingOptions, _signal?: AbortSignal) =>
+        new Promise<OperationValue<AudioResult>>((resolve) => { completions.push(resolve); })),
+      cancel: vi.fn((_signal: AbortSignal) => new Promise<MaskingCancellation>((resolve) => { confirmCancel = resolve; })),
+    };
     const { result } = renderHook(() => useWorkspace(adapter));
     const selected = source();
     const options: MaskingOptions = { mode: 'one-sided', matrix: 128 };
     act(() => result.current.selectFiles([selected]));
-    act(() => { void result.current.run(settings, options); });
+    let first!: Promise<void>;
+    act(() => { first = result.current.run(settings, options); });
     options.matrix = 4;
+    const firstSignal = adapter.run.mock.calls[0][3];
     expect(adapter.run).toHaveBeenNthCalledWith(1, selected, 'success', { mode: 'one-sided', matrix: 128 }, expect.any(AbortSignal));
-    act(() => result.current.cancel());
-    expect(adapter.run.mock.calls[0][3]?.aborted).toBe(true);
-    act(() => { void result.current.run(settings, options); });
+
+    let cancellation!: Promise<void>;
+    act(() => { cancellation = result.current.cancel(); });
+    expect(adapter.cancel).toHaveBeenCalledExactlyOnceWith(firstSignal);
+    expect(firstSignal?.aborted).toBe(true);
+    expect(result.current.cancelling).toBe(true);
+    expect(result.current.busy).toBe(true);
+    await act(() => result.current.run(settings, options));
+    expect(adapter.run).toHaveBeenCalledOnce();
+
+    await act(async () => { confirmCancel('cancelled'); await cancellation; });
+    expect(result.current.cancelling).toBe(false);
+    expect(result.current.busy).toBe(false);
+    expect(result.current.result).toBeNull();
+
+    let retry!: Promise<void>;
+    act(() => { retry = result.current.run(settings, options); });
+    expect(adapter.run).toHaveBeenNthCalledWith(2, selected, 'success', { mode: 'one-sided', matrix: 4 }, expect.any(AbortSignal));
+    const retrySignal = adapter.run.mock.calls[1][3];
+    expect(retrySignal).not.toBe(firstSignal);
+    expect(retrySignal?.aborted).toBe(false);
     const stale = demoResult();
-    await act(async () => { completions[0]({ status: 'success', value: stale }); });
+    await act(async () => { completions[0]({ status: 'success', value: stale }); await first; });
     expect(result.current.result).toBeNull();
     expect(result.current.busy).toBe(true);
     const current = demoResult();
-    await act(async () => { completions[1]({ status: 'success', value: current }); });
+    await act(async () => { completions[1]({ status: 'success', value: current }); await retry; });
     expect(result.current.result).toBe(current);
     expect(result.current.busy).toBe(false);
   });
   it('rejects empty/multiple files and does not fake success outside demo', async () => {
     const adapter = { run: vi.fn() };
     const { result } = renderHook(() => useWorkspace(adapter));
-    act(() => result.current.selectFiles([source(), source()])); expect(result.current.source).toBeNull();
-    act(() => result.current.selectFiles([new File([], 'empty.audio')])); expect(result.current.error).toContain('пуст');
+    act(() => result.current.selectFiles([source(), source()]));
+    expect(result.current.source).toBeNull();
+    expect(result.current.error).toContain('один аудиофайл');
+    act(() => result.current.selectFiles([new File([], 'empty.audio')]));
+    expect(result.current.source).toBeNull();
+    expect(result.current.error).toContain('пуст');
     act(() => result.current.selectFiles([source()]));
     await act(() => result.current.run({ ...settings, enabled: false }));
     expect(adapter.run).not.toHaveBeenCalled(); expect(result.current.result).toBeNull();

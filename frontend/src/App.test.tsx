@@ -18,7 +18,17 @@ it('navigates pages and history, keeps the theme and resets it on a fresh mount'
   const user = userEvent.setup();
   const view = render(<App />);
   expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent('Маскирование аудиозаписей');
-  await user.click(screen.getByRole('button', { name: 'Тёмная тема' }));
+  expect(within(screen.getByRole('main')).queryByText(/Учебный MVP/)).not.toBeInTheDocument();
+  expect(within(screen.getByRole('main')).queryByRole('note')).not.toBeInTheDocument();
+  const themeToggle = screen.getByRole('button', { name: 'Тёмная тема' });
+  expect(themeToggle.textContent).toBe('☀');
+  expect(themeToggle).toHaveAttribute('title', 'Включить тёмную тему');
+  expect(themeToggle).toHaveAttribute('aria-pressed', 'false');
+  themeToggle.focus();
+  await user.keyboard('[Space]');
+  expect(themeToggle.textContent).toBe('☾');
+  expect(themeToggle).toHaveAttribute('title', 'Включить светлую тему');
+  expect(themeToggle).toHaveAttribute('aria-pressed', 'true');
   await user.click(screen.getByRole('link', { name: 'Начать обработку' }));
   expect(window.location.pathname).toBe('/process');
   expect(screen.getByLabelText('Аудиофайл')).toBeInTheDocument();
@@ -87,7 +97,8 @@ it('shows all four stages and only the waiting messages before masking', () => {
 it('rejects non-audio chooser and drop inputs before accepting a valid WAV', async () => {
   const services = adapters();
   services.masking.available = async () => 'real';
-  vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json({ metrics: {} })));
+  vi.stubGlobal('fetch', vi.fn<typeof fetch>(async (url) => Response.json(url === '/api/account/legal/documents'
+    ? legalCatalog : url === '/api/account/legal/audio' ? { token: 'fixture-token' } : { metrics: {} })));
   render(<App adapters={services} />);
   await screen.findByText('Маскирование подключено');
   const input = screen.getByLabelText('Аудиофайл');
@@ -112,6 +123,8 @@ it('rejects non-audio chooser and drop inputs before accepting a valid WAV', asy
   expect(services.transcription.transcribe).not.toHaveBeenCalled();
   fireEvent.drop(screen.getByTestId('dropzone'), { dataTransfer: { files: [syntheticWav('valid.WAV')] } });
   expect(screen.getByLabelText('Предпрослушивание исходной записи')).toBeInTheDocument();
+  expect(screen.getByRole('button', { name: /Начать маскирование/ })).toBeDisabled();
+  await confirmAudio(userEvent.setup());
   expect(screen.getByRole('button', { name: /Начать маскирование/ })).toBeEnabled();
   expect(screen.queryByRole('alert')).not.toBeInTheDocument();
 });
@@ -192,7 +205,10 @@ it('removes demo controls and workspace labels and reports unavailable operation
   expect(screen.queryByRole('link', { name: 'К рабочей области' })).not.toBeInTheDocument();
   expect(screen.queryByText('Демонстрационный режим')).not.toBeInTheDocument();
   expect(screen.getByText('Сервис не подключён')).toBeInTheDocument();
+  vi.stubGlobal('fetch', vi.fn<typeof fetch>(async (url) => Response.json(url === '/api/account/legal/documents'
+    ? legalCatalog : url === '/api/account/legal/audio' ? { token: 'fixture-token' } : null)));
   selectFile();
+  await confirmAudio(user);
   await user.click(screen.getByRole('button', { name: /Начать маскирование/ }));
   expect(screen.getByRole('alert')).toHaveTextContent('Реальная обработка недоступна: сервис пока не подключён.');
   expect(screen.getByText('synthetic.wav')).toBeInTheDocument();
@@ -329,12 +345,19 @@ it.each(['test', 'real'] as const)('processes %s results, plays both files and t
 
 it('cancels an active masking request and never renders a late result', async () => {
   let finish!: (response: Response) => void;
-  const fetcher = vi.fn<typeof fetch>((url) => url === '/api/masking/status'
+  let confirmStop!: (response: Response) => void;
+  let stopCalls = 0;
+  const fetcher = vi.fn<typeof fetch>((url, init) => url === '/api/masking/status'
     ? Promise.resolve(Response.json({ test_mode: true, notice: maskingTestNotice }))
     : url === '/api/quality/status' ? Promise.resolve(Response.json({ metrics: {} }))
     : url === '/api/account/legal/documents' ? Promise.resolve(Response.json(legalCatalog))
-    : url === '/api/account/legal/audio' ? Promise.resolve(Response.json({ token: 'fixture-token' }))
+    : url === '/api/account/legal/audio' ? Promise.resolve(init?.method === 'DELETE'
+      ? new Response(null, { status: 204 }) : Response.json({ token: 'fixture-token' }))
     : url === '/api/account/session' ? Promise.resolve(Response.json(null))
+    : url === '/api/account/legal/audio/status' ? Promise.resolve(Response.json({ active: true }))
+    : url === '/api/account/legal/audio/masking/cancel' ? (++stopCalls === 1
+      ? new Promise((resolve) => { confirmStop = resolve; })
+      : Promise.resolve(Response.json({ status: 'cancelled' })))
     : new Promise((resolve) => { finish = resolve; }));
   vi.stubGlobal('fetch', fetcher);
   const user = userEvent.setup();
@@ -358,13 +381,63 @@ it('cancels an active masking request and never renders a late result', async ()
   expect(fetcher.mock.calls.filter(([url]) => url === '/api/masking/process')).toHaveLength(1);
   expect(screen.queryByText('replacement.wav')).not.toBeInTheDocument();
   await user.click(screen.getByRole('button', { name: 'Отменить обработку' }));
+  const stop = fetcher.mock.calls.find(([url]) => url === '/api/account/legal/audio/masking/cancel');
+  expect(new Headers(stop?.[1]?.headers).get('X-AudioMask-Audio-Confirmation')).toBe('fixture-token');
+  expect(stop?.[1]?.signal?.aborted).toBe(false);
   expect(fetcher.mock.calls.find(([url]) => url === '/api/masking/process')?.[1]?.signal?.aborted).toBe(true);
+  expect(screen.getByRole('button', { name: 'Отмена…' })).toBeDisabled();
+  fireEvent.submit(form);
+  expect(fetcher.mock.calls.filter(([url]) => url === '/api/masking/process')).toHaveLength(1);
+  expect(screen.queryByText('Запрос обработки отменён.')).not.toBeInTheDocument();
   await act(async () => { finish(Response.json({ test_mode: true })); });
+  await act(async () => { confirmStop(Response.json({ status: 'cancelled' })); });
   await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent('Запрос обработки отменён'));
   expectStages(...formStages);
   expect(screen.queryByRole('heading', { name: 'Результат тестовой обработки' })).not.toBeInTheDocument();
   expect(screen.getByText('fixture.wav')).toBeInTheDocument();
   expect(screen.getByRole('combobox', { name: 'Тип маскирования' })).toBeEnabled();
+
+  await user.click(screen.getByRole('button', { name: /Запустить тестовую обработку/ }));
+  await waitFor(() => expect(fetcher.mock.calls.filter(([url]) => url === '/api/masking/process')).toHaveLength(2));
+  await user.click(screen.getByRole('button', { name: 'Отозвать подтверждение' }));
+  const maskingCalls = fetcher.mock.calls.filter(([url]) => url === '/api/masking/process');
+  expect(maskingCalls[1][1]?.signal?.aborted).toBe(true);
+  await act(async () => { finish(Response.json({ test_mode: true })); });
+  expect(await screen.findByText('Действующие разрешения на обработку аудио отозваны.')).toBeVisible();
+  expect(screen.getByRole('button', { name: /Запустить тестовую обработку/ })).toBeDisabled();
+  expect(screen.queryByRole('button', { name: 'Открыть текущий результат' })).not.toBeInTheDocument();
+  expect(screen.queryByLabelText('Предпрослушивание исходной записи')).not.toBeInTheDocument();
+});
+
+it.each([
+  ['completed', 'Сервер уже завершил запрос. Отмена не применена.'],
+  ['unknown', 'Не удалось подтвердить отмену. Статус обработки на сервере неизвестен.'],
+] as const)('reports %s without claiming successful cancellation', async (status, message) => {
+  const services = adapters();
+  let resolve!: (value: Awaited<ReturnType<AudioAdapters['masking']['run']>>) => void;
+  services.masking = {
+    available: async () => 'test',
+    run: vi.fn<AudioAdapters['masking']['run']>(() => new Promise((done) => { resolve = done; })),
+    cancel: vi.fn(async () => status),
+  };
+  vi.stubGlobal('fetch', vi.fn<typeof fetch>(async (url) => Response.json(url === '/api/account/legal/documents'
+    ? legalCatalog : url === '/api/account/legal/audio' ? { token: 'fixture-token' } : null)));
+  const user = userEvent.setup();
+  render(<App adapters={services} />);
+  await screen.findByText(testBanner);
+  selectFile('fixture.wav');
+  await confirmAudio(user);
+  const matrix = screen.getByRole('combobox', { name: 'Размер матрицы маскирования' });
+  await user.selectOptions(matrix, '128');
+  await user.click(screen.getByRole('button', { name: /Запустить тестовую обработку/ }));
+  await user.click(screen.getByRole('button', { name: 'Отменить обработку' }));
+  expect(await screen.findByText(message)).toBeVisible();
+  expect(screen.queryByText('Запрос обработки отменён.')).not.toBeInTheDocument();
+  await act(async () => resolve({ status: 'error', message: 'Поздний ответ' }));
+  expect(screen.queryByText('Поздний ответ')).not.toBeInTheDocument();
+  expect(screen.getByText('fixture.wav')).toBeVisible();
+  expect(matrix).toHaveValue('128');
+  expect(screen.getByRole('button', { name: /Запустить тестовую обработку/ })).toBeEnabled();
 });
 
 it('preserves transcripts across tools and masking attempts until the recording actually changes', async () => {
@@ -395,6 +468,7 @@ it('preserves transcripts across tools and masking attempts until the recording 
   const mask = () => user.click(screen.getByRole('button', { name: /Начать маскирование/ }));
   const asr = () => user.click(screen.getByRole('button', { name: 'Запустить транскрибацию' }));
   upload();
+  await confirmAudio(user);
   await asr();
   expect(await screen.findByText('Текст: same.wav')).toBeVisible();
   await mask();
@@ -406,7 +480,6 @@ it('preserves transcripts across tools and masking attempts until the recording 
   expect(await screen.findByText('Текст: demasked.wav')).toBeVisible();
   await user.selectOptions(screen.getByRole('combobox', { name: 'Аудиозапись' }), 'masked');
   await user.click(screen.getByLabelText('Исходная ↔ Демаскированная'));
-  await confirmAudio(user);
   await user.click(screen.getByRole('button', { name: 'Оценить качество' }));
   expect(await screen.findByText('Высокое качество')).toBeVisible();
   expect(screen.getByText('Текст: masked.wav')).toBeVisible();
@@ -452,16 +525,20 @@ it('aborts the old request on navigation and leaves the new workspace usable', a
   run.mockImplementationOnce(() => new Promise((done) => { resolve = done; }));
   run.mockResolvedValueOnce({ status: 'error', message: 'Ошибка тестовой обработки.' });
   services.masking = { available: async () => 'test', run };
+  vi.stubGlobal('fetch', vi.fn<typeof fetch>(async (url) => Response.json(url === '/api/account/legal/documents'
+    ? legalCatalog : url === '/api/account/legal/audio' ? { token: 'fixture-token' } : null)));
   const user = userEvent.setup();
   render(<App adapters={services} />);
   await screen.findByText(testBanner);
   selectFile('old.wav');
+  await confirmAudio(user);
   await user.click(screen.getByRole('button', { name: /Запустить тестовую обработку/ }));
   await user.click(within(screen.getByRole('navigation', { name: 'Основная навигация' })).getByRole('link', { name: 'О проекте' }));
   expect(run.mock.calls[0][3]?.aborted).toBe(true);
   await user.click(within(screen.getByRole('navigation', { name: 'Основная навигация' })).getByRole('link', { name: 'Обработка' }));
   await screen.findByText(testBanner);
   selectFile('current.wav');
+  await confirmAudio(user);
   await user.click(screen.getByRole('button', { name: /Запустить тестовую обработку/ }));
   expect(await screen.findByRole('alert')).toHaveTextContent('Ошибка тестовой обработки.');
   await act(async () => { resolve(late); });
@@ -469,5 +546,88 @@ it('aborts the old request on navigation and leaves the new workspace usable', a
   expect(screen.queryByText('old.wav')).not.toBeInTheDocument();
   expect(screen.queryByRole('heading', { name: 'Результат демонстрации' })).not.toBeInTheDocument();
   expect(screen.getByRole('button', { name: /Запустить тестовую обработку/ })).toBeEnabled();
+});
+
+it('clears results and aborts quality and speech requests when another tab revokes approval', async () => {
+  const pause = vi.spyOn(HTMLMediaElement.prototype, 'pause').mockImplementation(() => {});
+  const source = syntheticWav();
+  const base64 = btoa(String.fromCharCode(...new Uint8Array(await readBytes(source))));
+  let revoked = false;
+  let approvalCount = 0;
+  let deferResults = false;
+  const late = new Map<string, { resolve: (value: Response) => void; signal?: AbortSignal | null }>();
+  const scores = { comparisons: { masked: { PESQ: { status: 'success', value: 4.321 } } } };
+  const speech = { model: 'gigaam-multi', language: 'ru', text: 'Текущая транскрипция' };
+  const fetcher = vi.fn<typeof fetch>(async (url, init) => {
+    switch (url) {
+      case '/api/account/legal/documents': return Response.json(legalCatalog);
+      case '/api/account/legal/audio': {
+        const { operation } = JSON.parse(String(init?.body));
+        return Response.json({ token: operation === 'approval' ? 'approval-' + ++approvalCount : operation });
+      }
+      case '/api/account/legal/audio/status':
+        expect(new Headers(init?.headers).get('X-AudioMask-Audio-Confirmation')).toBe('approval-' + approvalCount);
+        return Response.json({ active: !revoked });
+      case '/api/masking/status': return Response.json({ available: true, test_mode: false, notice: null });
+      case '/api/masking/process':
+        return Response.json({
+          masking_performed: true, test_mode: false, notice: null,
+          mode: 'two-sided', selected_matrix: 64, applied_matrix: 64,
+          masked: { file_name: 'masked.wav', media_type: 'audio/wav', base64 },
+          demasked: { file_name: 'demasked.wav', media_type: 'audio/wav', base64 },
+        });
+      case '/api/quality/status': return Response.json({ metrics: { PESQ: { status: 'available' } } });
+      case '/api/quality/evaluate':
+      case '/api/asr/transcribe':
+        if (deferResults) return new Promise((resolve) => late.set(url, { resolve, signal: init?.signal }));
+        return Response.json(url === '/api/quality/evaluate' ? scores : speech);
+      default: return Response.json(null);
+    }
+  });
+  vi.stubGlobal('fetch', fetcher);
+  const user = userEvent.setup();
+  render(<App />);
+  await screen.findByText('Маскирование подключено');
+  fireEvent.change(screen.getByLabelText('Аудиофайл'), { target: { files: [source] } });
+  await confirmAudio(user);
+  await user.click(screen.getByRole('button', { name: /Начать маскирование/ }));
+  await screen.findByRole('combobox', { name: 'Аудиозапись' });
+  await user.selectOptions(screen.getByRole('combobox', { name: 'Аудиозапись' }), 'demasked');
+  const download = await screen.findByRole('link', { name: 'Скачать аудио' });
+  const resultUrl = download.getAttribute('href');
+  const quality = () => user.click(screen.getByRole('button', { name: 'Оценить качество' }));
+  const asr = () => user.click(screen.getByRole('button', { name: 'Запустить транскрибацию' }));
+  await quality();
+  expect(await screen.findByText('4,321')).toBeVisible();
+  await asr();
+  expect(await screen.findByText(speech.text)).toBeVisible();
+  expect(screen.getByRole('button', { name: 'Сохранить оценки качества' })).toBeEnabled();
+  expect(screen.getByRole('button', { name: 'Сохранить транскрипции' })).toBeEnabled();
+
+  deferResults = true;
+  await quality();
+  await asr();
+  await waitFor(() => expect(late.size).toBe(2));
+  pause.mockClear();
+  revoked = true;
+  fireEvent.focus(window);
+  expect(await screen.findByText('Подтверждение обработки аудио больше не действует.')).toBeVisible();
+  expect([...late.values()].every(({ signal }) => signal?.aborted)).toBe(true);
+  expect(pause).toHaveBeenCalled();
+  expect(URL.revokeObjectURL).toHaveBeenCalledWith(resultUrl);
+  expect(download).not.toBeInTheDocument();
+  expect(screen.getByRole('button', { name: 'Сохранить оценки качества' })).toBeDisabled();
+  expect(screen.getByRole('button', { name: 'Сохранить транскрипции' })).toBeDisabled();
+  expect(screen.getByRole('button', { name: 'Запустить транскрибацию' })).toBeDisabled();
+  expect(screen.getByRole('button', { name: /Начать маскирование/ })).toBeDisabled();
+  await act(async () => {
+    late.get('/api/quality/evaluate')?.resolve(Response.json(scores));
+    late.get('/api/asr/transcribe')?.resolve(Response.json(speech));
+  });
+  revoked = false;
+  await confirmAudio(user);
+  expect(screen.queryByText('4,321')).not.toBeInTheDocument();
+  expect(screen.queryByText(speech.text)).not.toBeInTheDocument();
+  expect(screen.queryByRole('button', { name: 'Открыть текущий результат' })).not.toBeInTheDocument();
 });
 

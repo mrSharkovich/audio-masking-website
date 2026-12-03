@@ -1,12 +1,14 @@
-import { useEffect, useRef, useState } from 'react';
-import type { AudioResult, DemoSettings, MaskingAdapter, MaskingOptions } from '../types/audio';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import type { AudioResult, DemoSettings, MaskingAdapter, MaskingCancellation, MaskingOptions } from '../types/audio';
 import { isSupportedAudioFile, unsupportedAudioTitle } from '../types/audioUpload';
 
 export function useWorkspace(adapter: MaskingAdapter) {
-  const [source, setSource] = useState<File | null>(null);
+  const [recording, setRecording] = useState<{ file: File | null; version: number }>({ file: null, version: 0 });
+  const { file: source, version: sourceVersion } = recording;
   const [result, setResult] = useState<AudioResult | null>(null);
   const [view, setView] = useState<'form' | 'result'>('form');
   const [busy, setBusy] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
   const [error, setError] = useState('');
   const lock = useRef(false);
   const revision = useRef(0);
@@ -23,13 +25,15 @@ export function useWorkspace(adapter: MaskingAdapter) {
     if (!file.size) { setError('Файл пуст. Выберите другую запись.'); return; }
     if (!isSupportedAudioFile(file)) { setError(unsupportedAudioTitle); return; }
     revision.current++;
-    setSource(file); setResult(null); setView('form'); setError('');
+    setRecording((current) => ({ file, version: current.version + 1 }));
+    setResult(null); setView('form'); setError('');
     return true;
   };
   const clear = () => {
     if (lock.current) return;
     revision.current++;
-    setSource(null); setResult(null); setView('form'); setError('');
+    setRecording((current) => ({ file: null, version: current.version + 1 }));
+    setResult(null); setView('form'); setError('');
   };
   const run = async (settings: DemoSettings, options?: MaskingOptions) => {
     if (lock.current || !source) return;
@@ -53,13 +57,44 @@ export function useWorkspace(adapter: MaskingAdapter) {
       if (request === revision.current) { controller.current = null; lock.current = false; setBusy(false); }
     }
   };
-  const cancel = () => {
-    if (!controller.current) return;
-    revision.current++;
-    controller.current.abort(); controller.current = null;
-    lock.current = false; setBusy(false); setError('Запрос обработки отменён.');
+  const cancel = async () => {
+    const current = controller.current;
+    if (!current || current.signal.aborted) return;
+    const request = ++revision.current;
+    setCancelling(true);
+    let status: MaskingCancellation = 'unknown';
+    try {
+      const confirmation = adapter.cancel?.(current.signal);
+      current.abort();
+      status = confirmation ? await confirmation : 'cancelled';
+    } catch {
+      current.abort();
+    }
+    if (request !== revision.current) return;
+    controller.current = null;
+    lock.current = false;
+    setCancelling(false);
+    setBusy(false);
+    setError(status === 'cancelled' ? 'Запрос обработки отменён.'
+      : status === 'completed' || status === 'finished' ? 'Сервер уже завершил запрос. Отмена не применена.'
+        : 'Не удалось подтвердить отмену. Статус обработки на сервере неизвестен.');
   };
+  const resetResults = useCallback(() => {
+    revision.current++;
+    const current = controller.current;
+    if (current && !current.signal.aborted) {
+      current.abort();
+      void Promise.resolve().then(() => adapter.cancel?.(current.signal)).catch(() => {});
+    }
+    controller.current = null;
+    lock.current = false;
+    setBusy(false);
+    setResult(null);
+    setView('form');
+    setError('');
+    setCancelling(false);
+  }, [adapter]);
   const showForm = () => { if (!lock.current) { setView('form'); setError(''); } };
   const showResult = () => { if (!lock.current && result) { setView('result'); setError(''); } };
-  return { source, result, view, busy, error, selectFiles, clear, run, cancel, showForm, showResult };
+  return { source, sourceVersion, result, view, busy, cancelling, error, selectFiles, clear, run, cancel, resetResults, showForm, showResult };
 }

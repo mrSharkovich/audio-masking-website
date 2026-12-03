@@ -12,4 +12,6 @@ export async function confirmAudio(user: ReturnType<typeof userEvent.setup>) {
   await waitFor(() => { if (consent.matches(':disabled')) throw new Error('Loading legal documents'); });
   await user.click(consent);
   await user.click(screen.getByRole('checkbox', { name: /Подтверждаю право на материалы/ }));
+  await user.click(screen.getByRole('button', { name: 'Подтвердить' }));
+  await screen.findByText('Согласие подтверждено');
 }

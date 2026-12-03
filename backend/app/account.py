@@ -11,15 +11,18 @@ from threading import BoundedSemaphore, Lock
 from time import time
 from uuid import UUID
 
+from anyio import move_on_after, sleep
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, SecretStr, StrictBool, field_validator
 from starlette.concurrency import run_in_threadpool
 
-from .account_store import AccountStore
-from .legal import (ACCOUNT_ACTIONS, DOCUMENTS, AccountChoices, AudioChoices, Choice, LegalConfirmations,
-                    accept_account, cleanup, consent_history, event, latest_account_consent, missing_account_documents, publish,
-                    validate, withdraw_account)
+from .account_store import AccountStore, normalize_email
+from .legal import (ACCOUNT_ACTIONS, AUDIO_TTL, DOCUMENTS, AccountAudioChoice, AccountChoices, AudioChoices, AudioOperation,
+                    Choice, LegalConfirmations, accept_account, account_audio_status, account_consent_status, cleanup,
+                    consent_history, event, grant_account_audio, latest_account_consent, missing_account_documents,
+                    context, publish, validate, withdraw_account)
+from .masking_operations import MaskingOperations
 
 
 COOKIE = "audiomask_session"
@@ -40,10 +43,12 @@ class Credentials(BaseModel):
     email: str = Field(max_length=254)
     password: SecretStr = Field(min_length=1, max_length=256)
 
-    @field_validator("email")
+    @field_validator("email", mode="before")
     @classmethod
     def valid_email(cls, value):
-        email = value.strip().lower()
+        if not isinstance(value, str):
+            return value
+        email = normalize_email(value)
         if not re.fullmatch(r"[^\s@]+@[^\s@.]+(?:\.[^\s@.]+)+", email):
             raise ValueError("Некорректная почта")
         return email
@@ -101,6 +106,7 @@ class Accounts:
         self.lock = Lock()
         self.hash_slots = BoundedSemaphore(4)
         self.legal = LegalConfirmations(self, COOKIE)
+        self.masking_operations = MaskingOperations(AUDIO_TTL)
         self.router = self.routes()
 
     def limit(self, request):
@@ -168,19 +174,22 @@ class Accounts:
     def clear_session_cookie(self, response):
         response.delete_cookie(COOKIE, path="/api", secure=self.secure_cookie, httponly=True, samesite="strict")
 
-    def record_if_allowed(self, request, operation, args):
+    def record_if_allowed(self, request, operation, args, finalize=None):
         with self.store.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             if not self.legal.valid(db, request):
                 return False
-            return operation(*args, db=db)
+            saved = operation(*args, db=db)
+            if finalize is not None:
+                finalize(db.commit)
+            return saved
 
     async def audio_user(self, request):
         return request.state.audio_user
 
-    async def record(self, request, operation, *args):
+    async def record(self, request, operation, *args, finalize=None):
         try:
-            saved = await run_in_threadpool(self.record_if_allowed, request, operation, args)
+            saved = await run_in_threadpool(self.record_if_allowed, request, operation, args, finalize)
             if saved is False:
                 request.state.history_failed = True
             return saved
@@ -216,6 +225,21 @@ class Accounts:
                 return
             offset = next_offset
 
+    def register_masking(self, request, operation, result):
+        if operation == "masking" and not self.masking_operations.register(
+            context(result["token"]), request.state.audio_binding,
+        ):
+            raise HTTPException(503, "Слишком много разрешений на маскирование. Повторите позже.")
+        return result
+
+    def masking_for_cancel(self, request):
+        token = context(request.headers.get("x-audiomask-audio-confirmation", ""))
+        if token is None:
+            return None
+        with self.store.connect() as db:
+            user, binding = self.legal.identity(db, request)
+        return self.masking_operations.find(token, (user, binding)) if binding else None
+
     def routes(self):
         router = APIRouter(prefix="/api/account")
 
@@ -238,7 +262,47 @@ class Accounts:
 
         @router.post("/legal/audio", status_code=201)
         def confirm_audio(data: AudioChoices, request: Request, response: Response):
-            return self.legal.issue(data, request, response)
+            result = self.legal.issue(data, request, response)
+            return self.register_masking(request, data.operation, result)
+
+        @router.get("/legal/audio/status")
+        def guest_audio_status(request: Request, response: Response):
+            response.headers["Cache-Control"] = "no-store"
+            return self.legal.guest_approval_status(request)
+
+        @router.get("/legal/audio/consent")
+        def audio_consent(request: Request, response: Response):
+            response.headers["Cache-Control"] = "no-store"
+            with self.transaction(request) as (db, user):
+                status = account_audio_status(db, user["id"])
+                status["account_documents_current"] = not missing_account_documents(db, user["id"])
+                return status
+
+        @router.post("/legal/audio/consent")
+        def grant_audio_consent(data: AccountAudioChoice, request: Request):
+            with self.transaction(request, write=True) as (db, user):
+                status = grant_account_audio(db, user["id"], data)
+                status["account_documents_current"] = not missing_account_documents(db, user["id"])
+                return status
+
+        @router.post("/legal/audio/token", status_code=201)
+        def account_audio_token(data: AudioOperation, request: Request):
+            result = self.legal.issue_account(data, request)
+            return self.register_masking(request, data.operation, result)
+
+        @router.post("/legal/audio/masking/cancel")
+        async def cancel_masking(request: Request):
+            operation = await run_in_threadpool(self.masking_for_cancel, request)
+            if operation is None:
+                raise HTTPException(404, "Статус обработки недоступен.")
+            status = await run_in_threadpool(operation.cancel)
+            if status == "cancelled":
+                with move_on_after(10):
+                    while not operation.done.is_set():
+                        await sleep(0.025)
+                if not operation.done.is_set():
+                    return {"status": "cancelling"}
+            return {"status": status}
 
         @router.post("/legal/account/consent", status_code=204)
         def grant_account_consent(data: Choice, request: Request):
@@ -270,6 +334,8 @@ class Accounts:
                     "account_consent_granted": bool(latest and latest["action"] == "consented"),
                     "missing": missing_account_documents(db, user["id"]),
                     "save_transcripts": self.store.saves_transcripts(db, user["id"]),
+                    "account_consent": account_consent_status(db, user["id"]),
+                    "audio_consent": account_audio_status(db, user["id"], history=True),
                 }
 
         @router.get("/export")
@@ -370,13 +436,16 @@ class Accounts:
                 with self.store.connect() as db:
                     db.execute("BEGIN IMMEDIATE")
                     publish(db)
-                    cursor = db.execute("INSERT INTO users(name,email,password_hash) VALUES (?,?,?)",
-                                        (data.name, data.email, hashed))
+                    try:
+                        cursor = db.execute("INSERT INTO users(name,email,password_hash) VALUES (?,?,?)",
+                                            (data.name, data.email, hashed))
+                    except sqlite3.IntegrityError as exc:
+                        if exc.sqlite_errorcode != sqlite3.SQLITE_CONSTRAINT_UNIQUE:
+                            raise
+                        raise HTTPException(409, "Эта электронная почта уже используется.") from None
                     user_id = cursor.lastrowid
                     accept_account(db, user_id)
                     self.set_session(db, request, response, user_id)
-            except sqlite3.IntegrityError:
-                raise HTTPException(409, "Эта электронная почта уже используется.") from None
             finally:
                 self.hash_slots.release()
             return {"id": user_id, "name": data.name, "email": data.email}
@@ -386,14 +455,14 @@ class Accounts:
             self.limit(request)
             try:
                 with self.store.connect() as db:
-                    user = db.execute("SELECT * FROM users WHERE email = ?", (data.email,)).fetchone()
+                    user = db.execute("SELECT * FROM users WHERE normalize_email(email) = ?", (data.email,)).fetchone()
                     salt, stored = user["password_hash"].split(":") if user else ("00" * 16, "00" * 32)
                     valid = compare_digest(password_hash(data.password.get_secret_value(), bytes.fromhex(salt)), stored)
                     if not valid or user is None:
                         raise HTTPException(401, "Неверная электронная почта или пароль.")
                     db.execute("BEGIN IMMEDIATE")
                     current = db.execute(
-                        "SELECT id, name, email FROM users WHERE id = ? AND email = ? AND password_hash = ?",
+                        "SELECT id, name, email FROM users WHERE id = ? AND normalize_email(email) = ? AND password_hash = ?",
                         (user["id"], data.email, user["password_hash"]),
                     ).fetchone()
                     if current is None:
@@ -433,6 +502,16 @@ class Accounts:
                 if summary:
                     page["summary"] = self.store.overview(db, user["id"])
                 return page
+
+        @router.get("/experiments/{experiment_id}/notes")
+        def experiment_notes(experiment_id: UUID, request: Request,
+                             offset: int = Query(0, ge=0, le=2_147_483_647),
+                             limit: int = Query(20, ge=1, le=50)):
+            with self.transaction(request) as (db, user):
+                notes = self.store.experiment_notes(db, user["id"], str(experiment_id), offset, limit)
+                if notes is None:
+                    raise HTTPException(404, "Эксперимент не найден.")
+                return {"notes": notes[:limit], "next_offset": offset + limit if len(notes) > limit else None}
 
         @router.delete("/experiments/{experiment_id}", status_code=204)
         def delete_experiment(experiment_id: UUID, request: Request):

@@ -32,6 +32,21 @@ export interface Dashboard {
   summary?: { processed: number; tests: number; assessments: number; transcripts: number };
 }
 
+export function readExperimentNotes(id: string, offset: number, signal?: AbortSignal) {
+  return accountRequest<{ notes: AccountNote[]; next_offset: number | null }>(
+    `experiments/${encodeURIComponent(id)}/notes?offset=${offset}`, 'GET', undefined, signal,
+  );
+}
+
+export async function readExperimentSelection(ids: string[], signal?: AbortSignal) {
+  const requests = [];
+  for (let start = 0; start < ids.length; start += 50) {
+    const params = new URLSearchParams(ids.slice(start, start + 50).map((id) => ['ids', id]));
+    requests.push(accountRequest<Dashboard>(`experiments/selection?${params}`, 'GET', undefined, signal));
+  }
+  return Promise.all(requests);
+}
+
 export function historyHeaders(experiment?: string, recording?: TranscriptSource): Record<string, string> {
   return {
     'X-AudioMask-Request': '1',
@@ -58,12 +73,12 @@ export class AccountRequestError extends Error {
   constructor(message: string, readonly status: number) { super(message); }
 }
 
-export async function accountRequest<T>(path: string, method = 'GET', data?: object, signal?: AbortSignal): Promise<T> {
+export async function accountRequest<T>(path: string, method = 'GET', data?: object, signal?: AbortSignal, headers?: Record<string, string>): Promise<T> {
   let response: Response;
   try {
     response = await fetch(`/api/account/${path}`, {
       method, signal, cache: 'no-store',
-      headers: { ...historyHeaders(), ...(data ? { 'Content-Type': 'application/json' } : {}) },
+      headers: { ...historyHeaders(), ...(data ? { 'Content-Type': 'application/json' } : {}), ...headers },
       body: data ? JSON.stringify(data) : undefined,
     });
   } catch {

@@ -17,7 +17,7 @@ from app.legal import AUDIO_PATHS, cleanup
 from app.main import create_app
 from app.masking import MaskingCancelled
 from app.privacy_cleanup import remove_stale_workspaces
-from legal_fixtures import LEGAL, REQUEST, audio_choice, audio_headers, choices
+from legal_fixtures import LEGAL, REQUEST, account_audio_token, audio_choice, audio_headers, grant_account_audio, choices
 from test_api import RecordingAdapter, wav
 
 
@@ -159,15 +159,24 @@ class PrivacyTests(unittest.TestCase):
                 if signed_in:
                     self.register(first)
                     self.assertEqual(second.post(API + "login", json=USER).status_code, 200)
-                approval = audio_choice(first, "approval").json()["token"]
-                if not signed_in:
+                if signed_in:
+                    self.assertEqual(grant_account_audio(first).status_code, 200)
+                    issued = account_audio_token(first, "asr")
+                else:
+                    approval = audio_choice(first, "approval").json()["token"]
                     second.cookies.update(first.cookies)
-                issued = audio_choice(first, "asr", approval)
+                    issued = audio_choice(first, "asr", approval)
                 self.assertEqual(issued.status_code, 201)
                 self.assertEqual(second.delete(LEGAL + "audio").status_code, 204)
                 for client in (first, second):
-                    self.assertEqual(audio_choice(client, "asr", approval).status_code, 409)
+                    if signed_in:
+                        self.assertEqual(client.get(LEGAL + "audio/consent").json()["status"], "withdrawn")
+                        self.assertEqual(account_audio_token(client, "asr").status_code, 409)
+                    else:
+                        self.assertEqual(audio_choice(client, "asr", approval).status_code, 409)
                 self.assertEqual(audio_choice(first, "asr").status_code, 409)
+                if signed_in:
+                    self.assertEqual(grant_account_audio(second).json()["status"], "active")
                 self.assertEqual(self.transcribe(first, {
                     **REQUEST, "X-AudioMask-Audio-Confirmation": issued.json()["token"],
                 }).status_code, 403)
@@ -215,6 +224,7 @@ class PrivacyTests(unittest.TestCase):
             result = pool.submit(self.client.post, path, headers=headers, files={"file": ("sample.wav", wav())})
             self.assertTrue(started.wait(5))
             self.assertEqual(second.delete(LEGAL + "audio").status_code, 204)
+            self.assertEqual(grant_account_audio(second).json()["status"], "active")
             response = result.result(timeout=8)
         self.assertTrue(cancelled.is_set())
         self.assertEqual(response.status_code, 403)
@@ -227,8 +237,7 @@ class PrivacyTests(unittest.TestCase):
         self.assertEqual(self.client.get(API + "export").status_code, 200)
         self.assertEqual(self.client.post(API + "notes", json={"text": "Blocked"}).status_code, 409)
         self.assertEqual(self.client.patch(API + "profile", json={"name": "Blocked"}).status_code, 409)
-        payload = {**choices(self.client, consent="audio-consent", materials="audio-policy"), "operation": "asr"}
-        self.assertEqual(self.client.post(LEGAL + "audio", json=payload).status_code, 409)
+        self.assertEqual(account_audio_token(self.client, "asr").status_code, 409)
         account_choice = choices(self.client, consent="consent")["consent"]
         self.assertEqual(self.client.post(LEGAL + "account/consent", json=account_choice).status_code, 204)
         self.assertEqual(self.transcribe(self.client, token).status_code, 403)
@@ -348,7 +357,7 @@ class PrivacyMigrationTests(unittest.TestCase):
             store = AccountStore(path)
             for _ in range(2):
                 with store.connect() as db:
-                    self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 5)
+                    self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 7)
                     self.assertTrue(store.saves_transcripts(db, 1))
                     self.assertEqual(db.execute("SELECT event_id FROM consent_events").fetchone()[0], "e")
                     self.assertFalse(db.execute("PRAGMA foreign_key_check").fetchall())

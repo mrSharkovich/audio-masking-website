@@ -66,6 +66,7 @@ it('yields during a large WAV decode so cancellation can interrupt it', async ()
     demasked: { file_name: 'test-demasked.wav', media_type: 'audio/wav', base64: btoa('RIFF0000WAVE' + '\0'.repeat(300000)) },
   };
   const response = Response.json(data);
+  const decode = vi.spyOn(globalThis, 'atob');
   const parse = response.json.bind(response);
   vi.spyOn(response, 'json').mockImplementation(async () => {
     const body = await parse();
@@ -75,6 +76,20 @@ it('yields during a large WAV decode so cancellation can interrupt it', async ()
   const fetcher = vi.fn<typeof fetch>().mockResolvedValue(response);
   const adapter = createHttpMaskingAdapter({ fetcher });
   expect(await adapter.run(syntheticWav(), 'success', undefined, controller.signal)).toEqual({
-    status: 'error', message: 'Запрос обработки отменён.',
+    status: 'error', message: 'Сервер завершил обработку. Декодирование результата прервано.',
+  });
+  expect(decode).toHaveBeenCalledTimes(2); // WAV header and first chunk only.
+});
+
+it('reports unknown server status when interrupted before a response', async () => {
+  const controller = new AbortController();
+  const fetcher = vi.fn<typeof fetch>((_input, init) => new Promise((_resolve, reject) => {
+    init?.signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')));
+  }));
+  const pending = createHttpMaskingAdapter({ fetcher }).run(syntheticWav(), 'success', undefined, controller.signal);
+  expect(fetcher).toHaveBeenCalledOnce();
+  controller.abort();
+  expect(await pending).toEqual({
+    status: 'error', message: 'Запрос прерван. Статус обработки на сервере неизвестен.',
   });
 });

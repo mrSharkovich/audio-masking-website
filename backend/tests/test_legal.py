@@ -15,7 +15,7 @@ from app.account_store import AccountStore, SCHEMA
 from app.config import Settings
 from app.legal import AUDIO_PATHS, DOCUMENTS, GUEST_COOKIE, digest
 from app.main import create_app
-from legal_fixtures import LEGAL, REQUEST, audio_headers, choices
+from legal_fixtures import LEGAL, REQUEST, account_audio_token, audio_choice, audio_headers, choices, grant_account_audio
 from test_api import RecordingAdapter, wav
 
 
@@ -49,8 +49,11 @@ class LegalTests(unittest.TestCase):
         self.assertEqual({item["document_id"] for item in catalog}, set(DOCUMENTS))
         for item in catalog:
             self.assertEqual(item["sha256"], sha256(item["text"].encode("utf-8")).hexdigest())
-            expected_date = "2026-12-01" if item["document_id"] == "privacy" else "2026-11-30"
-            self.assertEqual(item["published_at"], expected_date)
+            expected_release = {
+                "privacy": (4, "2026-12-02"), "audio-consent": (3, "2026-12-02"),
+                "audio-policy": (2, "2026-12-02"), "consent": (2, "2026-11-30"), "terms": (1, "2026-11-30"),
+            }[item["document_id"]]
+            self.assertEqual((item["version"], item["published_at"]), expected_release)
         with AccountStore(self.path).connect():
             pass
         accepted = choices(self.client, consent="consent", terms="terms")
@@ -165,6 +168,30 @@ class LegalTests(unittest.TestCase):
             self.assertEqual(self.client.post(path, headers=expired, **body).status_code, 403)
         self.assertEqual(len(self.adapter.calls), 1)
 
+    def test_guest_approval_status_checks_cookie_expiration_and_revocation(self):
+        response = audio_choice(self.client, "approval")
+        self.assertEqual(response.status_code, 201)
+        approval = response.json()
+        self.assertGreater(approval["expires"], 0)
+        headers = {"X-AudioMask-Audio-Confirmation": approval["token"]}
+        path = LEGAL + "audio/status"
+        current = self.client.get(path, headers=headers)
+        self.assertEqual(current.json(), {"active": True})
+        self.assertEqual(current.headers["cache-control"], "no-store")
+        other = self.new_client()
+        self.assertEqual(other.get(path, headers=headers).json(), {"active": False})
+        issued = audio_choice(self.client, "asr", approval["token"])
+        self.assertEqual(issued.status_code, 201)
+        self.assertEqual(self.client.get(path, headers={
+            "X-AudioMask-Audio-Confirmation": issued.json()["token"],
+        }).json(), {"active": False})
+        with patch("app.legal.time", return_value=approval["expires"]):
+            self.assertEqual(self.client.get(path, headers=headers).json(), {"active": False})
+        other.cookies.set(GUEST_COOKIE, self.client.cookies[GUEST_COOKIE], path="/api")
+        self.assertEqual(other.delete(LEGAL + "audio").status_code, 204)
+        self.assertEqual(self.client.get(path, headers=headers).json(), {"active": False})
+        self.assertEqual(audio_choice(self.client, "asr", approval["token"]).status_code, 409)
+
     def test_concurrent_replay_admits_only_one_upload(self):
         path = AUDIO_PATHS["asr"]
         headers = audio_headers(self.client, path)
@@ -191,6 +218,73 @@ class LegalTests(unittest.TestCase):
         with closing(sqlite3.connect(self.path)) as db:
             editions = db.execute("SELECT version, sha256 FROM legal_documents WHERE document_id = 'audio-consent' ORDER BY version").fetchall()
             self.assertEqual(editions, [(old["version"], old["sha256"]), (old["version"] + 1, digest(new_text))])
+
+    def test_account_audio_consent_persists_across_files_and_sessions_without_importing_guest_choice(self):
+        approval = audio_choice(self.client, "approval").json()["token"]
+        guest_approval = {"X-AudioMask-Audio-Confirmation": approval}
+        self.assertEqual(self.client.get(LEGAL + "audio/status", headers=guest_approval).json(), {"active": True})
+        guest = audio_headers(self.client, AUDIO_PATHS["asr"])
+        registration = self.register()
+        self.assertEqual(registration.status_code, 201)
+        user_id = registration.json()["id"]
+        privacy = self.client.get("/api/account/privacy").json()
+        self.assertEqual(privacy["missing"], [])
+        self.assertEqual(privacy["account_consent"]["status"], "active")
+        self.assertEqual(privacy["audio_consent"], {
+            "status": "missing", "at": None, "expires": None, "history": [],
+        })
+        self.assertEqual(self.client.get(LEGAL + "audio/status", headers=guest_approval).json(), {"active": False})
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertEqual(db.execute("""
+                SELECT purpose, action, guest_id FROM consent_events WHERE user_id = ? ORDER BY purpose
+            """, (user_id,)).fetchall(), [("account", "consented", None), ("terms", "accepted", None)])
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM account_audio_consents").fetchone()[0], 0)
+            self.assertEqual(db.execute("""
+                SELECT COUNT(*) FROM consent_events WHERE user_id IS NULL AND purpose = 'audio'
+            """).fetchone()[0], 2)
+        status_path = LEGAL + "audio/consent"
+        status = self.client.get(status_path)
+        self.assertEqual(status.json()["status"], "missing")
+        self.assertEqual(status.headers["cache-control"], "no-store")
+        self.assertEqual(account_audio_token(self.client, "asr").status_code, 409)
+        self.assertEqual(audio_choice(self.client, "approval").status_code, 409)
+        self.assertEqual(self.client.post(AUDIO_PATHS["asr"], headers=guest).status_code, 403)
+        grant = grant_account_audio(self.client).json()
+        self.assertEqual(grant["status"], "active")
+        self.assertIsNotNone(grant["expires"])
+        for filename in ("first.wav", "second.wav"):
+            issued = account_audio_token(self.client, "asr")
+            self.assertEqual(issued.status_code, 201)
+            headers = {**REQUEST, "X-AudioMask-Audio-Confirmation": issued.json()["token"]}
+            body = {"data": {"language": "ru"}, "files": {"file": (filename, wav())}}
+            self.assertEqual(self.client.post(AUDIO_PATHS["asr"], headers=headers, **body).status_code, 200)
+            self.assertEqual(self.client.post(AUDIO_PATHS["asr"], headers=headers, **body).status_code, 403)
+        self.assertEqual(self.client.post("/api/account/logout").status_code, 204)
+        self.assertEqual(account_audio_token(self.client, "asr").status_code, 401)
+        self.assertEqual(self.client.post("/api/account/login", json=USER).status_code, 200)
+        self.assertEqual(self.client.get(status_path).json(), grant)
+        self.assertEqual(account_audio_token(self.client, "asr").status_code, 201)
+        other = self.new_client()
+        self.assertEqual(self.register(other, email="other@example.test").status_code, 201)
+        self.assertEqual(other.get(status_path).json()["status"], "missing")
+        self.assertEqual(account_audio_token(other, "asr").status_code, 409)
+
+    def test_account_audio_requires_current_document_and_unexpired_consent(self):
+        self.assertEqual(self.register().status_code, 201)
+        self.assertEqual(grant_account_audio(self.client).status_code, 200)
+        headers = audio_headers(self.client, AUDIO_PATHS["asr"])
+        old = DOCUMENTS["audio-consent"]
+        text = old["text"] + "\nНовая редакция."
+        with patch.dict(DOCUMENTS, {"audio-consent": {**old, "version": old["version"] + 1,
+                                                      "text": text, "sha256": digest(text)}}):
+            self.assertEqual(self.client.get(LEGAL + "audio/consent").json()["status"], "outdated")
+            self.assertEqual(account_audio_token(self.client, "asr").status_code, 409)
+            self.assertEqual(self.client.post(AUDIO_PATHS["asr"], headers=headers).status_code, 403)
+            self.assertEqual(grant_account_audio(self.client).json()["status"], "active")
+            with AccountStore(self.path).connect() as db:
+                db.execute("UPDATE account_audio_consents SET expires=0")
+            self.assertEqual(self.client.get(LEGAL + "audio/consent").json()["status"], "expired")
+            self.assertEqual(account_audio_token(self.client, "asr").status_code, 409)
 
     def test_authenticated_token_cannot_follow_new_session_or_account(self):
         self.assertEqual(self.register().status_code, 201)
@@ -235,7 +329,7 @@ class MigrationTests(unittest.TestCase):
 
         def reopen():
             with AccountStore(self.path).connect() as db:
-                self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 5)
+                self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 7)
                 self.assertEqual(db.execute("PRAGMA foreign_keys").fetchone()[0], 1)
                 self.assertFalse(db.execute("PRAGMA foreign_key_check").fetchall())
                 self.assertEqual(self.snapshot(db), before)

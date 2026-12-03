@@ -11,7 +11,7 @@ import wave
 from anyio import create_task_group, fail_after, sleep
 
 from fastapi import FastAPI, Request
-from starlette.datastructures import UploadFile
+from starlette.datastructures import MutableHeaders, UploadFile
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, PrivateAttr
 from fastapi.exceptions import RequestValidationError
@@ -41,8 +41,10 @@ ASR_UPLOAD_TIMEOUT_SECONDS = 180
 
 class BodyLimit:
     """Bound multipart data before parsing/spooling, even without Content-Length."""
-    def __init__(self, app, limit: int, masking_timeout: float, quality_limit: int, quality_timeout: float, legal):
+    def __init__(self, app, limit: int, masking_timeout: float, quality_limit: int, quality_timeout: float, legal,
+                 masking_operations):
         self.app, self.limit, self.legal = app, limit, legal
+        self.masking_operations = masking_operations
         self.masking_timeout = masking_timeout
         self.quality_limit, self.quality_timeout = quality_limit, quality_timeout
 
@@ -55,7 +57,7 @@ class BodyLimit:
 
             async def send(message):
                 if message["type"] == "http.response.start":
-                    message["headers"] = [*message.get("headers", []), (b"cache-control", b"no-store")]
+                    MutableHeaders(scope=message)["Cache-Control"] = "no-store"
                 await original_send(message)
 
             headers = dict(scope["headers"])
@@ -79,7 +81,23 @@ class BodyLimit:
             request.state.audio_user = user
         if not account and not audio:
             return await self.app(scope, receive, send)
-        masking = scope["path"] == "/api/masking/process"
+        operation = None
+        if audio and scope["path"] == AUDIO_PATHS["masking"]:
+            operation, started = self.masking_operations.start(request.state.audio_token)
+            if not started:
+                response = Response(status_code=499) if operation and operation.cancelled.is_set() else error(
+                    409, "masking_operation_unavailable", "Получите новое разрешение на обработку.",
+                )
+                return await response(scope, receive, send)
+            request.state.masking_operation = operation
+        try:
+            return await self.buffer_request(scope, receive, send, account, request if audio else None, operation)
+        finally:
+            if operation is not None:
+                operation.finish()
+
+    async def buffer_request(self, scope, receive, send, account, request, operation):
+        masking = operation is not None
         quality = scope["path"] == "/api/quality/evaluate"
         timeout = (10 if account else self.quality_timeout if quality else
                    self.masking_timeout if masking else ASR_UPLOAD_TIMEOUT_SECONDS)
@@ -89,20 +107,41 @@ class BodyLimit:
         if quality:
             scope["audiomask.quality_deadline"] = monotonic() + timeout
         body = bytearray()
+        disconnected = False
+
+        async def read_body():
+            nonlocal disconnected
+            while True:
+                message = await receive()
+                if message["type"] == "http.disconnect":
+                    disconnected = True
+                    if operation is not None:
+                        operation.cancel()
+                    return None
+                chunk = message.get("body", b"")
+                if len(body) + len(chunk) > limit:
+                    return error(413, "upload_too_large", "Превышен допустимый размер запроса.")
+                body.extend(chunk)
+                if not message.get("more_body", False):
+                    return None
+
+        async def stop_upload(group):
+            while not operation.cancelled.is_set():
+                await sleep(0.025)
+            group.cancel_scope.cancel()
+
         limit_response = None
         try:
             with fail_after(timeout):
-                while True:
-                    message = await receive()
-                    if message["type"] == "http.disconnect":
-                        return
-                    chunk = message.get("body", b"")
-                    if len(body) + len(chunk) > limit:
-                        limit_response = error(413, "upload_too_large", "Превышен допустимый размер запроса.")
-                        break
-                    body.extend(chunk)
-                    if not message.get("more_body", False):
-                        break
+                if masking:
+                    async with create_task_group() as upload_group:
+                        upload_group.start_soon(stop_upload, upload_group)
+                        try:
+                            limit_response = await read_body()
+                        finally:
+                            upload_group.cancel_scope.cancel()
+                else:
+                    limit_response = await read_body()
         except TimeoutError:
             if account:
                 return await error(408, "request_timeout", "Истекло время ожидания запроса.")(scope, receive, send)
@@ -111,6 +150,10 @@ class BodyLimit:
             if not masking:
                 return await error(408, "upload_timeout", "Истекло время загрузки аудиофайла.")(scope, receive, send)
             limit_response = error(504, "masking_timeout", "Истекло время загрузки аудиофайла.")
+        if disconnected:
+            return
+        if operation is not None and operation.cancelled.is_set():
+            return await Response(status_code=499)(scope, receive, send)
         if limit_response is not None:
             return await limit_response(scope, receive, send)
         delivered = False
@@ -122,7 +165,7 @@ class BodyLimit:
             delivered = True
             return {"type": "http.request", "body": bytes(body), "more_body": False}
 
-        if not audio:
+        if request is None:
             return await self.app(scope, replay, send)
 
         async def allowed():
@@ -139,7 +182,7 @@ class BodyLimit:
         permission = await allowed()
         if not permission:
             return await permission_error(permission)(scope, replay, send)
-        cancelled = request.state.audio_cancelled = Event()
+        cancelled = request.state.audio_cancelled = operation.cancelled if operation is not None else Event()
         replaced = False
 
         async def guard_response(message):
@@ -156,7 +199,10 @@ class BodyLimit:
             while True:
                 await sleep(0.25)
                 if not await allowed():
-                    cancelled.set()
+                    if operation is not None:
+                        await run_in_threadpool(operation.cancel)
+                    else:
+                        cancelled.set()
                     return
 
         async with create_task_group() as group:
@@ -260,7 +306,8 @@ def create_app(settings: Settings | None = None, adapters: Mapping[str, AsrAdapt
     app.add_middleware(BodyLimit, limit=settings.max_file_bytes + 64 * 1024,
                        masking_timeout=settings.masking_timeout_seconds,
                        quality_limit=settings.max_file_bytes + 2 * quality_file_limit + 64 * 1024,
-                       quality_timeout=settings.quality_timeout_seconds, legal=accounts.legal)
+                       quality_timeout=settings.quality_timeout_seconds, legal=accounts.legal,
+                        masking_operations=accounts.masking_operations)
     app.include_router(accounts.router)
     app.include_router(quality_router(settings, quality_file_limit, accounts))
 
@@ -305,24 +352,79 @@ def create_app(settings: Settings | None = None, adapters: Mapping[str, AsrAdapt
             return error(503, "masking_unavailable", "Маскирование недоступно.")
         if not masking_slot.acquire(blocking=False):
             return error(503, "masking_busy", "Обработка занята. Повторите запрос позже.")
-        cancelled = request.state.audio_cancelled
+        operation = request.state.masking_operation
         deadline = request.scope["audiomask.masking_deadline"]
-        user = None
-        metadata = None
-        saved_status = "failed"
 
         def checkpoint():
-            if cancelled.is_set():
-                raise MaskingCancelled()
+            operation.checkpoint()
             if monotonic() >= deadline:
                 raise TimeoutError()
 
         async def watch_disconnect():
             while (await request.receive())["type"] != "http.disconnect":
                 pass
-            cancelled.set()
+            await run_in_threadpool(operation.cancel)
+
+        async def process_and_save(upload, mode, matrix):
+            user = await accounts.audio_user(request)
+            try:
+                checkpoint()
+                result = await run_in_threadpool(process_upload, upload.file, mode, matrix,
+                                                 masking_executor, settings, checkpoint)
+                checkpoint()
+                duration = result.pop("duration")
+                hashes = result.pop("_hashes")
+                if user is not None:
+                    experiment = await accounts.record(
+                        request, accounts.store.experiment, user, upload.filename, duration,
+                        "test" if result["test_mode"] else "completed", mode, matrix,
+                        result["applied_matrix"], hashes, finalize=operation.finalize,
+                    )
+                    if experiment is False:
+                        await run_in_threadpool(operation.cancel)
+                    if experiment:
+                        result["experiment_id"] = experiment
+                    else:
+                        operation.finalize()
+                else:
+                    operation.finalize()
+            except MaskingCancelled:
+                raise
+            except TimeoutError:
+                response = error(504, "masking_timeout", "Истекло время обработки.")
+            except WorkerUnavailable:
+                response = error(503, "masking_unavailable", "Исполнитель маскирования недоступен.")
+            except WorkerFailed:
+                response = error(502, "masking_failed", "Исполнитель маскирования не вернул корректный результат.")
+            except UploadTooLarge:
+                response = error(413, "upload_too_large", "Превышен допустимый размер аудиофайла.")
+            except EmptyUpload:
+                response = error(422, "empty_audio", "Аудиофайл пуст.")
+            except InvalidAudio:
+                response = error(415, "invalid_audio", "Не удалось декодировать аудио. Проверьте формат, целостность и длительность записи.")
+            except AudioPreparationUnavailable:
+                response = error(503, "audio_preparation_unavailable", "Преобразование аудио недоступно. Для этого файла нужен настроенный FFmpeg.")
+            except Exception:
+                response = error(500, "masking_failed", "Не удалось выполнить обработку.")
+            else:
+                return JSONResponse(result, headers=accounts.audio_headers(request))
+
+            def finalize_failure(commit=None):
+                operation.finalize(commit, status="finished")
+
+            if user is not None:
+                saved = await accounts.record(request, accounts.store.experiment, user, upload.filename,
+                                              None, "failed", mode, matrix, finalize=finalize_failure)
+                if saved is False:
+                    await run_in_threadpool(operation.cancel)
+                if not saved:
+                    finalize_failure()
+            else:
+                finalize_failure()
+            return response
 
         try:
+            operation.checkpoint()
             async with request.form(max_files=1, max_fields=2, max_part_size=1024) as form:
                 upload = form.get("file")
                 mode, matrix = form.get("mode", "two-sided"), form.get("matrix", "64")
@@ -330,59 +432,23 @@ def create_app(settings: Settings | None = None, adapters: Mapping[str, AsrAdapt
                         or len(form.multi_items()) != len(form) or mode not in MODES
                         or matrix not in tuple(map(str, MATRICES))):
                     return error(422, "invalid_form", "Передайте один аудиофайл, допустимый режим и размер матрицы.")
-                user = await accounts.audio_user(request)
-                metadata = (upload.filename, mode, int(matrix))
-                failure = None
-                async with create_task_group() as task_group:
-                    task_group.start_soon(watch_disconnect)
+                async with create_task_group() as group:
+                    group.start_soon(watch_disconnect)
                     try:
-                        result = await run_in_threadpool(process_upload, upload.file, mode, int(matrix),
-                                                         masking_executor, settings, checkpoint)
-                    except Exception as exc:
-                        failure = exc
+                        response = await process_and_save(upload, mode, int(matrix))
+                    except MaskingCancelled:
+                        response = Response(status_code=499)
                     finally:
-                        task_group.cancel_scope.cancel()
-                checkpoint()
-                if failure is not None:
-                    raise failure
-                duration = result.pop("duration")
-                hashes = result.pop("_hashes")
-                saved_status = "test" if result["test_mode"] else "completed"
-                if user is not None:
-                    experiment = await accounts.record(request, accounts.store.experiment, user, upload.filename,
-                                                       duration, saved_status, mode, int(matrix),
-                                                       result["applied_matrix"], hashes)
-                    if experiment:
-                        result["experiment_id"] = experiment
-                return JSONResponse(result, headers=accounts.audio_headers(request))
+                        group.cancel_scope.cancel()
+                return response
         except MaskingCancelled:
-            saved_status = "cancelled"
             return Response(status_code=499)
-        except TimeoutError:
-            return error(504, "masking_timeout", "Истекло время обработки.")
-        except WorkerUnavailable:
-            return error(503, "masking_unavailable", "Исполнитель маскирования недоступен.")
-        except WorkerFailed:
-            return error(502, "masking_failed", "Исполнитель маскирования не вернул корректный результат.")
         except HTTPException:
             return error(422, "invalid_form", "Некорректный multipart-запрос.")
-        except UploadTooLarge:
-            return error(413, "upload_too_large", "Превышен допустимый размер аудиофайла.")
-        except EmptyUpload:
-            return error(422, "empty_audio", "Аудиофайл пуст.")
-        except InvalidAudio:
-            return error(415, "invalid_audio", "Не удалось декодировать аудио. Проверьте формат, целостность и длительность записи.")
-        except AudioPreparationUnavailable:
-            return error(503, "audio_preparation_unavailable", "Преобразование аудио недоступно. Для этого файла нужен настроенный FFmpeg.")
         except Exception:
             return error(500, "masking_failed", "Не удалось выполнить обработку.")
         finally:
-            cancelled.set()
             masking_slot.release()
-            if user is not None and metadata and saved_status in {"failed", "cancelled"}:
-                filename, mode, matrix = metadata
-                await accounts.record(request, accounts.store.experiment, user, filename, None,
-                                      saved_status, mode, matrix)
 
     @app.get("/api/health")
     def health():

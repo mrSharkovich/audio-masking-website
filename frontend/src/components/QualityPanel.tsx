@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { CSSProperties } from 'react';
 import { httpQuality, qualityComparisons, qualityMetrics, qualityScales } from '../adapters/httpQuality';
 import type { QualityComparison, QualityEvaluationAdapter, QualityProbe, QualityRecordings, QualityScores } from '../adapters/httpQuality';
@@ -76,7 +76,7 @@ export function QualityPanel({ recordings, recordingNames, testMode, adapter = h
     return () => controller.abort();
   }, [adapter, hasFiles, probe]);
 
-  useEffect(() => () => {
+  useLayoutEffect(() => () => {
     active.current?.abort();
     active.current = null;
   }, [adapter, hasFiles]);
@@ -115,7 +115,7 @@ export function QualityPanel({ recordings, recordingNames, testMode, adapter = h
 
   return <section className="auxiliary-panel" aria-labelledby="quality-heading">
     <div className="panel-title"><span className="section-index" aria-hidden="true">03</span><h3 id="quality-heading">Оценка качества аудио</h3><QualityInfo />
-      <SaveFileButton label="Сохранить оценки качества" filename="audiomask-quality.md" extension=".md"
+      <SaveFileButton cancelOnUnmount label="Сохранить оценки качества" filename="audiomask-quality.md" extension=".md"
         disabled={running} content={scores && Object.keys(scores).length ? () => qualityReport(scores, recordingNames, testMode) : undefined} />
     </div>
     <p>Метрики при 16 кГц оценивают качество звучания. Стойкость маскирования требует отдельной проверки.</p>

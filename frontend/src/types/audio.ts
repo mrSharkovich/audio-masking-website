@@ -51,7 +51,10 @@ export const asrConfigurations = {
 } as const satisfies Record<AudioLanguage, AsrConfiguration>;
 export type TranscriptionResult = Partial<Record<TranscriptSource, OperationValue<string>>>;
 
+export type MaskingCancellation = 'cancelled' | 'completed' | 'finished' | 'unknown';
+
 export interface MaskingAdapter {
+  cancel?(signal: AbortSignal): Promise<MaskingCancellation>;
   available?(signal: AbortSignal): Promise<MaskingAvailability>;
   run(source: File, outcome: DemoOutcome, options?: MaskingOptions, signal?: AbortSignal): Promise<OperationValue<AudioResult>>;
 }

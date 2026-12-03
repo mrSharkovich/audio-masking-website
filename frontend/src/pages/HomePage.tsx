@@ -1,7 +1,6 @@
 export function HomePage() {
   return <><section className="workspace-section" aria-labelledby="home-heading">
     <div className="workspace-intro"><div><p className="studio-label"><span className="studio-dot" aria-hidden="true" />Аудиостудия</p><h1 id="home-heading">Маскирование аудиозаписей</h1><p className="intro-copy">AudioMask — пространство для исследования маскирования аудио: от выбора записи до прослушивания и анализа результата.</p></div></div>
-    <div className="demo-banner" role="note"><span className="demo-icon" aria-hidden="true">i</span><div><strong>Учебный MVP</strong><span>Используйте тестовые записи. Доступность вычислений зависит от подключения локальных компонентов и отображается в рабочей области.</span></div></div>
     <div className="form-actions"><a className="button primary" href="/process">Начать обработку</a><a className="text-button" href="/how-it-works">Как это работает</a></div>
   </section>
   <section className="how-section" aria-labelledby="features-heading">
